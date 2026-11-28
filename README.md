@@ -1,10 +1,8 @@
-# Patina
+# Companion Framework™ · Patina
 
-> A cognitive framework that builds beliefs about a subject, tracks confidence over time, detects contradictions, and acts on what it notices — with governed autonomy and human gates.
-
-Patina is an architecture for building systems that form, hold, decay, and act on beliefs about a subject. It maintains an epistemically honest model with quantified confidence, temporal decay, contradiction detection, and graduated autonomy earned through accuracy. The framework is subject-agnostic: demonstrated at personal scale (one person's Slack and email history), designed for team and organizational scale.
-
-![Patina Demo](patina-demo.gif)
+> Patina is the belief engine of the Companion Framework™: it builds beliefs about a subject, tracks confidence over time, detects contradictions, and acts on what it notices, with governed autonomy and human gates.
+>
+> Use it to develop, orchestrate and interact with emotionally grounded AI agents: agents built on large language models that learn a person's voice, relationships and priorities, and earn autonomy through accuracy.
 
 ## Quick Start
 
@@ -24,6 +22,10 @@ patina catch-up
 # See everything ranked by priority quadrant
 patina priorities
 ```
+
+Patina is an architecture for building systems that form, hold, decay, and act on beliefs about a subject. It maintains an epistemically honest model with quantified confidence, temporal decay, contradiction detection, and graduated autonomy earned through accuracy. The framework is subject-agnostic: demonstrated at personal scale (one person's Slack and email history), designed for team and organizational scale.
+
+![Patina Demo](patina-demo.gif)
 
 ## What It Does
 
@@ -245,6 +247,6 @@ uv run ruff check && uv run ruff format
 
 - [autoloop](https://github.com/Sanctum-Origo-Systems/autoloop) — the autonomous builder pipeline that implements issues filed by the observer
 
-## License
+## License and trademark
 
-Apache 2.0
+The code is free and open source under the [Apache License 2.0](LICENSE). "Companion Framework" is a trademark of Sanctum Origo Systems LLC. See [TRADEMARKS.md](TRADEMARKS.md) for how you can use the name.
