@@ -1,3 +1,7 @@
+## v0.44.2 (2026-11-28)
+- #723: Docs: add Companion Framework trademark notice ($0.00)
+Total: 1 PRs, $0.00
+
 ## v0.44.1 (2026-11-27)
 - #719: Fix: pin mcp below 2.0 so fresh tool installs of patina-mcp start ($0.55)
 Total: 1 PRs, $0.55
