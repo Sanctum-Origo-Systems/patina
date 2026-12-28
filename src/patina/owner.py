@@ -13,8 +13,11 @@ from patina.store import DEFAULT_HOME
 
 
 def normalize_alias(alias: str) -> str:
-    """Strip platform prefix (e.g. 'slack:', 'display_name:') from an alias."""
-    if ":" in alias:
+    """Strip platform prefix (e.g. 'slack:', 'display_name:') from an alias.
+
+    An Exchange DN is returned whole: a ``:`` inside it is not a prefix.
+    """
+    if ":" in alias and not alias.lstrip().upper().startswith("/O="):
         return alias.split(":", 1)[1]
     return alias
 
