@@ -3860,8 +3860,8 @@ def test_fix_junk_senders_split_needed_emits_no_merges(db_conn):
 
 def test_split_dn_sink_dry_run(db_conn):
     """Dry-run shows 3 routes and leaves database unchanged."""
-    _add_person(db_conn, "p-a", "Alice Tran", ["ahandle"])
-    _add_person(db_conn, "p-b", "Bob Marsh", ["bhandle"])
+    _add_person(db_conn, "p-a", "Alice Tran", [f"{_DN_PREFIX}{_GUID}-AHANDLE"])
+    _add_person(db_conn, "p-b", "Bob Marsh", [f"{_DN_PREFIX}{_GUID}-BHANDLE"])
 
     full_dn_a = f"{_DN_PREFIX}{_GUID}-AHANDLE"
     full_dn_b = f"{_DN_PREFIX}{_GUID}-BHANDLE"
@@ -3890,10 +3890,10 @@ def test_split_dn_sink_dry_run(db_conn):
     assert before == after
 
 
-def test_split_dn_sink_commit_routes_and_creates_ref(db_conn):
-    """Commit mode routes observations and creates reference entity."""
-    _add_person(db_conn, "p-a", "Alice Tran", ["ahandle"])
-    _add_person(db_conn, "p-b", "Bob Marsh", ["bhandle"])
+def test_split_dn_sink_commit_routes_and_keeps_unowned_dn(db_conn):
+    """Commit mode routes observations; a DN without an owner stays, with no reference (#755)."""
+    _add_person(db_conn, "p-a", "Alice Tran", [f"{_DN_PREFIX}{_GUID}-AHANDLE"])
+    _add_person(db_conn, "p-b", "Bob Marsh", [f"{_DN_PREFIX}{_GUID}-BHANDLE"])
 
     full_dn_a = f"{_DN_PREFIX}{_GUID}-AHANDLE"
     full_dn_b = f"{_DN_PREFIX}{_GUID}-BHANDLE"
@@ -3934,9 +3934,7 @@ def test_split_dn_sink_commit_routes_and_creates_ref(db_conn):
     ).fetchone()
     assert obs_c["sender_entity_id"] == "sink"
 
-    ref = db_conn.execute("SELECT type FROM entities WHERE name = ?", (full_dn_c,)).fetchone()
-    assert ref is not None
-    assert ref["type"] == "reference"
+    assert db_conn.execute("SELECT 1 FROM entities WHERE type = 'reference'").fetchone() is None
 
     p_a = db_conn.execute("SELECT aliases FROM entities WHERE id = 'p-a'").fetchone()
     assert full_dn_a in json.loads(p_a["aliases"])
@@ -3948,12 +3946,12 @@ def test_split_dn_sink_commit_routes_and_creates_ref(db_conn):
     sink_aliases = json.loads(sink["aliases"])
     assert full_dn_a not in sink_aliases
     assert full_dn_b not in sink_aliases
-    assert full_dn_c not in sink_aliases
+    assert full_dn_c in sink_aliases
 
 
 def test_split_dn_sink_rederives_claims(db_conn):
     """Commit mode resets processed flag for entities receiving observations."""
-    _add_person(db_conn, "p-a", "Alice Tran", ["ahandle"])
+    _add_person(db_conn, "p-a", "Alice Tran", [f"{_DN_PREFIX}{_GUID}-AHANDLE"])
 
     full_dn_a = f"{_DN_PREFIX}{_GUID}-AHANDLE"
     truncated_dn = f"{_DN_PREFIX}TRUNC"
@@ -3992,7 +3990,7 @@ def test_split_post_ingest_routes_to_person(db_conn):
     """After split, resolve_entity_id finds person for full DN, not sink."""
     from patina.graph import resolve_entity_id
 
-    _add_person(db_conn, "p-a", "Alice Tran", ["ahandle"])
+    _add_person(db_conn, "p-a", "Alice Tran", [f"{_DN_PREFIX}{_GUID}-AHANDLE"])
 
     full_dn_a = f"{_DN_PREFIX}{_GUID}-AHANDLE"
     truncated_dn = f"{_DN_PREFIX}TRUNC"
@@ -4114,8 +4112,8 @@ def test_split_dn_sink_outlook_adapter_path(db_conn):
     sink_entity_id = obs_rows[0]["id"][:8]
     truncated_dn = f"{_DN_PREFIX}TRUNC"
     _add_person(db_conn, sink_entity_id, truncated_dn, [full_dn_a, full_dn_b])
-    _add_person(db_conn, "p-a", "Alice Tran", ["ahandle"])
-    _add_person(db_conn, "p-b", "Bob Marsh", ["bhandle"])
+    _add_person(db_conn, "p-a", "Alice Tran", [f"{_DN_PREFIX}{_GUID}-AHANDLE"])
+    _add_person(db_conn, "p-b", "Bob Marsh", [f"{_DN_PREFIX}{_GUID}-BHANDLE"])
 
     db_conn.execute(
         "UPDATE observations SET sender_entity_id = ?",
@@ -4136,8 +4134,8 @@ def test_split_dn_sink_outlook_adapter_path(db_conn):
 
 def test_split_dn_sink_dry_run_nonzero_routable(db_conn):
     """Dry-run against a store with multiple sender DNs reports nonzero routable count."""
-    _add_person(db_conn, "p-a", "Alice Tran", ["ahandle"])
-    _add_person(db_conn, "p-b", "Bob Marsh", ["bhandle"])
+    _add_person(db_conn, "p-a", "Alice Tran", [f"{_DN_PREFIX}{_GUID}-AHANDLE"])
+    _add_person(db_conn, "p-b", "Bob Marsh", [f"{_DN_PREFIX}{_GUID}-BHANDLE"])
 
     full_dn_a = f"{_DN_PREFIX}{_GUID}-AHANDLE"
     full_dn_b = f"{_DN_PREFIX}{_GUID}-BHANDLE"
@@ -4203,7 +4201,7 @@ def test_split_dn_sink_zero_routable_no_changes(db_conn):
 
 def test_split_dn_sink_multi_source_dry_run(db_conn):
     """Dry-run with email, Slack, and calendar obs shows routable counts per source."""
-    _add_person(db_conn, "p-a", "Alice Tran", ["ahandle", "slack:U0ALICE01"])
+    _add_person(db_conn, "p-a", "Alice Tran", [f"{_DN_PREFIX}{_GUID}-AHANDLE", "slack:U0ALICE01"])
     _add_person(db_conn, "p-b", "Bob Marsh", ["bhandle", "bob@example.com"])
 
     full_dn_a = f"{_DN_PREFIX}{_GUID}-AHANDLE"
@@ -4249,8 +4247,13 @@ def test_split_dn_sink_multi_source_dry_run(db_conn):
     db_conn.commit()
 
     before = _snapshot_entities(db_conn)
+    # The email without a sender_dn is only a guess, so it moves on request (#755).
     result = split_dn_sink(db_conn, "sink", dry_run=True)
+    assert result["routable_observations"] == 3
+    assert result["guessed_observations"] == 1
+    assert result["unroutable_by_source"] == {"outlook_mcp_email": 2}
 
+    result = split_dn_sink(db_conn, "sink", dry_run=True, include_guessed=True)
     assert result["routable_observations"] == 4
     assert result["unroutable_by_source"] == {"outlook_mcp_email": 1}
 
@@ -4260,7 +4263,7 @@ def test_split_dn_sink_multi_source_dry_run(db_conn):
 
 def test_split_dn_sink_multi_source_commit(db_conn):
     """Commit mode routes email, Slack, and calendar obs; unroutable stays on sink."""
-    _add_person(db_conn, "p-a", "Alice Tran", ["ahandle", "slack:U0ALICE01"])
+    _add_person(db_conn, "p-a", "Alice Tran", [f"{_DN_PREFIX}{_GUID}-AHANDLE", "slack:U0ALICE01"])
     _add_person(db_conn, "p-b", "Bob Marsh", ["bhandle", "bob@example.com"])
 
     full_dn_a = f"{_DN_PREFIX}{_GUID}-AHANDLE"
@@ -4300,7 +4303,7 @@ def test_split_dn_sink_multi_source_commit(db_conn):
         )
     db_conn.commit()
 
-    result = split_dn_sink(db_conn, "sink", dry_run=False)
+    result = split_dn_sink(db_conn, "sink", dry_run=False, include_guessed=True)
 
     assert result["observations_routed"] == 4
     assert result["unroutable_by_source"] == {"outlook_mcp_email": 1}
@@ -4342,7 +4345,7 @@ def test_split_dn_sink_multi_source_commit(db_conn):
 
 def test_split_dn_sink_calendar_routes_via_channel_id(db_conn):
     """Calendar obs with outlook_mcp_email source routes via channel_id prefix."""
-    _add_person(db_conn, "p-dana", "Dana Brook", ["user_a"])
+    _add_person(db_conn, "p-dana", "Dana Brook", ["user_a@example.com"])
 
     full_dn = f"{_DN_PREFIX}ABC123-USER_A"
     truncated_dn = f"{_DN_PREFIX}TRUNC"
@@ -4355,7 +4358,7 @@ def test_split_dn_sink_calendar_routes_via_channel_id(db_conn):
         "  metadata, ingested_at, processed)"
         " VALUES ('obs-cal-live', 'outlook_mcp_email', 'calendar:M1', 1000.0, 'sink',"
         "  'The quick brown fox', ?, '2025-01-01T00:00:00+00:00', 1)",
-        (json.dumps({"organizer_dn": "user_a"}),),
+        (json.dumps({"organizer_dn": "user_a@example.com"}),),
     )
     db_conn.commit()
 
@@ -4404,7 +4407,10 @@ def test_split_dn_sink_calendar_backfill_organizer_from_text(db_conn):
 
 
 def test_split_dn_sink_calendar_backfill_organizer_without_attendees(db_conn):
-    """Calendar text with no ``Attendees:`` part (#651) still backfills the organizer."""
+    """Calendar text with no ``Attendees:`` part (#651) still gives the organizer.
+
+    A plain name is no proof, so the observation stays and the person is listed (#755).
+    """
     _add_person(db_conn, "p-dana", "Dana Brook", ["Brook, Dana"])
     _add_person(db_conn, "sink", f"{_DN_PREFIX}TRUNC", [f"{_DN_PREFIX}ABC123-DBROOK"])
 
@@ -4419,13 +4425,16 @@ def test_split_dn_sink_calendar_backfill_organizer_without_attendees(db_conn):
     db_conn.commit()
 
     result = split_dn_sink(db_conn, "sink", dry_run=False)
-    assert result["observations_routed"] == 1
+    assert result["observations_routed"] == 0
+    assert result["possibly_same"] == [
+        {"name": "Brook, Dana", "others": [{"id": "p-dana", "name": "Dana Brook"}]}
+    ]
 
     obs = db_conn.execute(
         "SELECT sender_entity_id, metadata FROM observations WHERE id = 'obs-cal-noatt'"
     ).fetchone()
-    assert obs["sender_entity_id"] == "p-dana"
-    assert json.loads(obs["metadata"])["organizer_dn"] == "Brook, Dana"
+    assert obs["sender_entity_id"] == "sink"
+    assert json.loads(obs["metadata"]) == {}
 
 
 # ── split_dn_sink: Slack backfill and source widening (#485) ─────
@@ -4463,7 +4472,7 @@ def test_split_dn_sink_slack_live_routes(db_conn):
 
 
 def test_split_dn_sink_slack_backfill_from_channel_peers(db_conn):
-    """Slack obs without sender_slack_id backfills from channel peers."""
+    """On request, Slack obs without sender_slack_id backfills from channel peers."""
     _add_person(db_conn, "p-a", "Alice Tran", ["ahandle", "slack:U0ALICE01"])
 
     full_dn_a = f"{_DN_PREFIX}{_GUID}-AHANDLE"
@@ -4495,10 +4504,10 @@ def test_split_dn_sink_slack_backfill_from_channel_peers(db_conn):
         )
     db_conn.commit()
 
-    result = split_dn_sink(db_conn, "sink", dry_run=True)
+    result = split_dn_sink(db_conn, "sink", dry_run=True, include_guessed=True)
     assert result["routable_observations"] == 2
 
-    result = split_dn_sink(db_conn, "sink", dry_run=False)
+    result = split_dn_sink(db_conn, "sink", dry_run=False, include_guessed=True)
     assert result["observations_routed"] == 2
 
     obs = db_conn.execute(

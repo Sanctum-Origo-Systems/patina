@@ -350,18 +350,15 @@ def _expected_after_dedup(entities: dict, senders: dict, report: dict) -> tuple[
     return {k: tuple(v) for k, v in ents.items()}, senders
 
 
-def _expected_entities_after_split(entities: dict, report: dict) -> tuple[dict, set]:
-    """Apply a split report's routes; returns (existing entities, added (type, name) set)."""
+def _expected_entities_after_split(entities: dict, report: dict) -> dict:
+    """Apply a split report's routes; a DN without an owner stays, and nothing is added (#755)."""
     ents = {k: list(v) for k, v in entities.items()}
     sink = report["entity_id"]
-    added = set()
     for route in report["routes"]:
-        ents[sink][2] = ents[sink][2] - {route["dn"]}
         if route["target_id"]:
+            ents[sink][2] = ents[sink][2] - {route["dn"]}
             ents[route["target_id"]][2] = ents[route["target_id"]][2] | {route["dn"]}
-        else:
-            added.add(("reference", route["dn"]))
-    return {k: tuple(v) for k, v in ents.items()}, added
+    return {k: tuple(v) for k, v in ents.items()}
 
 
 def _expected_after_repair(entities: dict, report: dict) -> dict:
@@ -528,9 +525,7 @@ def test_dry_runs_preview_exactly_what_commit_writes(identity_store):
     committed = split_dn_sink(conn, SINK_ID, dry_run=False)
     assert committed["routes"] == preview["routes"]
     after = _entity_state(conn)
-    expected_ents, expected_added = _expected_entities_after_split(ents, preview)
-    assert {k: v for k, v in after.items() if k in ents} == expected_ents
-    assert {(v[0], v[1]) for k, v in after.items() if k not in ents} == expected_added
+    assert after == _expected_entities_after_split(ents, preview)
 
     moved = {o: s for o, s in _obs_senders(conn).items() if s != senders[o]}
     assert len(moved) == committed["observations_routed"] == preview["routable_observations"]
