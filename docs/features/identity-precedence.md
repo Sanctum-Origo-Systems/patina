@@ -143,6 +143,14 @@ non-zero and leaves the store unchanged.
 Before `--confirm` is run on the live store, the Observer posts the dry-run
 output and the Owner approves it.
 
+## Pruning non-person entities
+
+`patina entity prune --non-person` deletes entities that never sent a message
+and whose name doesn't look like a person's. A person who holds a full DN and
+whose name only comes from a DN is kept: the full DN itself, its short name, or
+a cut-off DN. Such a name says nothing about who it is. The command prints how
+many were kept for this reason.
+
 ## Cleaning up junk senders
 
 `patina entity fix-senders` (`fix_junk_senders`) looks at senders whose name is
@@ -160,14 +168,6 @@ an Exchange DN or a bare email. Without `--confirm` it only shows its plan.
   alone, never merged or retyped.
 - **Anything else**, such as a bare email or a cut-off DN with no full DN, is
   merged into the person it resolves to, or retyped as `reference`.
-
-## Pruning non-person entities
-
-`patina entity prune --non-person` deletes entities that never sent a message
-and whose name doesn't look like a person's. A person who holds a full DN and
-whose name only comes from a DN is kept: the full DN itself, its short name, or
-a cut-off DN. Such a name says nothing about who it is. The command prints how
-many were kept for this reason.
 
 ## Consumers
 
