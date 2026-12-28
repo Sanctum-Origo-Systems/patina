@@ -356,6 +356,8 @@ def is_organization(name: str) -> bool:
 
 _LEGACY_DN_RE = re.compile(r"^/[Oo]=")
 _BARE_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+# The neutral name that a repair or a split gives to a record of several people.
+_SINK_LABEL_RE = re.compile(r"^/O=SINK/", re.IGNORECASE)
 
 
 def _is_junk_sender_name(name: str) -> bool:
@@ -761,11 +763,13 @@ def _looks_like_first_name(name: str) -> bool:
     return token[:1].isupper() and token.lower() not in NON_PERSON_TOKENS
 
 
-# Plural and mailer local parts that the word-bounded _NON_PERSON_RE misses (#546).
+# Local parts that the word-bounded, case-sensitive _NON_PERSON_RE misses (#546, #764).
+# Ingest drops mail from these too, so only add a word that can't be a person's name.
 _AUTOMATED_LOCAL_RE = re.compile(
     r"(?:^|[._+-])("
     r"notifications|alerts|updates|digest|news"
     r"|bounces?|mailer-daemon|donotreply|do-not-reply|do_not_reply"
+    r"|no[._-]?reply|newsletters?"
     r")(?:$|[._+-])",
     re.IGNORECASE,
 )
@@ -1934,9 +1938,12 @@ def _plan_junk_sender_fixes(conn: sqlite3.Connection) -> dict:
       or, alone, the same email address. Weaker matches, such as the DN's short
       name, go to ``possibly_same``; a cut-off name goes to ``cut_off``, for
       ``repair_dn_names``.
-    - A multi-identity sink goes to ``split_needed`` and is left alone.
-    - Any other is merged into the one person its name or aliases resolve to,
-      or retyped as ``reference`` if there is none.
+    - A multi-identity sink, or a record with a sink's neutral name, goes to
+      ``split_needed`` and is left alone. Nobody is merged into the latter.
+    - Any other is merged into the one person its name or aliases resolve to.
+      If there is none, an email address stays a person and goes to
+      ``email_only``, unless it is clearly automated (#764). The rest is retyped
+      as ``reference``.
     """
     entities = {
         r["id"]: r
@@ -1965,14 +1972,17 @@ def _plan_junk_sender_fixes(conn: sqlite3.Connection) -> dict:
         "split_needed": [],
         "possibly_same": [],
         "cut_off": [],
+        "email_only": [],
     }
     if not junk_ids:
         return plan
+    sink_labels = {eid for eid, r in entities.items() if _SINK_LABEL_RE.match(r["name"])}
+    no_target = junk_ids | sink_labels
 
     alias_lookup: dict[str, set[str]] = {}
     norm_lookup: dict[str, str] = {}
     for eid, ent in entities.items():
-        if eid in junk_ids:
+        if eid in no_target:
             continue
         name, *aliases = tokens[eid]
         norm = _normalize_for_dedup(name)
@@ -2001,31 +2011,46 @@ def _plan_junk_sender_fixes(conn: sqlite3.Connection) -> dict:
             if ident.startswith("slack:"):
                 continue
             tid = resolve_entity_id(conn, ident)
-            if not tid or tid == eid or tid in junk_ids:
+            if not tid or tid == eid or tid in no_target:
                 tid = norm_lookup.get(_normalize_for_dedup(ident))
             found.append(tid)
-        return list(dict.fromkeys(t for t in found if t and t != eid and t not in junk_ids))
+        return list(dict.fromkeys(t for t in found if t and t != eid and t not in no_target))
 
     def name_of(eid: str) -> dict:
         return {"id": eid, "name": entities[eid]["name"]}
+
+    def is_retypable(eid: str) -> bool:
+        """True when a sender with this name, and nobody to merge into, is not kept as a person."""
+        name = entities[eid]["name"]
+        if _BARE_EMAIL_RE.match(name):
+            return is_automated_address(name) or is_non_person(name)
+        return _is_junk_sender_name(name) and not dn_keys(tokens[eid])
 
     targets: dict[str, str] = {}
     known: dict[str, str] = {}  # person known by one full DN -> that DN's key
     for eid in sorted(junk_ids):
         name, *aliases = tokens[eid]
         dns = dn_keys(tokens[eid])
-        if len(dns) == 1 and not _is_multi_identity(name, aliases):
+        is_sink = eid in sink_labels or _is_multi_identity(name, aliases)
+        if len(dns) == 1 and not is_sink:
             known[eid] = next(iter(dns))
             continue
         loose = loose_targets(eid)
-        if len(loose) > 1 or _is_multi_identity(name, aliases):
+        if len(loose) > 1 or is_sink:
             plan["split_needed"].append({**name_of(eid), "target_count": len(loose)})
-        elif loose:
+        elif is_retypable(eid):
+            if loose:
+                targets[eid] = loose[0]
+            else:
+                plan["retyped"].append(name_of(eid))
+        elif loose and not is_retypable(loose[0]):
             targets[eid] = loose[0]
         else:
-            plan["retyped"].append(name_of(eid))
+            # Also if the only match is junk itself: the next run would retype them both.
+            plan["email_only"].append(name_of(eid))
 
-    proven, unclear = _match_known_people(entities, tokens, junk_ids, known)
+    candidates = {eid: r for eid, r in entities.items() if eid not in sink_labels}
+    proven, unclear = _match_known_people(candidates, tokens, junk_ids, known)
     targets.update(proven)
 
     holders = _holders_by_token((eid, t[0], t[1:]) for eid, t in tokens.items())

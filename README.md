@@ -76,7 +76,7 @@ patina entity cleanup              # remove claims/relationships pointing at del
 patina entity rekey-references     # strip credential params from reference URLs (--confirm)
 patina entity resolve-names        # rename entities still named by a raw Slack ID (--confirm)
 patina entity retype               # retype person entities that look like organizations (--confirm)
-patina entity fix-senders          # merge or retype junk senders: cut-off DNs, raw emails (--confirm)
+patina entity fix-senders          # merge or retype junk senders: cut-off DNs, automated emails (--confirm)
 patina entity clean-slack-aliases  # drop slack: aliases that are not valid Slack IDs (--confirm)
 patina entity repair-multi-identity  # repair multi-identity sinks holding a member's name or handle (--confirm)
 patina entity repair-sink-handles  # strip member handles left on multi-identity sinks (--confirm)

@@ -213,10 +213,19 @@ an Exchange DN or a bare email. Without `--confirm` it only shows its plan.
   another alias, and any refused match, is only listed.
 - **A cut-off name next to a full DN** is left for
   `patina entity repair-dn-names`.
-- **Several full DNs or Slack IDs** (a multi-identity sink): counted and left
-  alone, never merged or retyped.
+- **Several full DNs or Slack IDs** (a multi-identity sink), or the neutral name
+  `/O=SINK/<id>` that a repair gives to such a record: counted and left alone,
+  never merged or retyped.
 - **Anything else**, such as a bare email or a cut-off DN with no full DN, is
-  merged into the person it resolves to, or retyped as `reference`.
+  merged into the person it resolves to. If it resolves to nobody:
+  - **An email address stays a person** and is listed under "Known only by an
+    email address, left unchanged". This includes unclear ones, such as a team
+    mailbox, and a person whose only match is a record with a junk name itself.
+  - **A clearly automated address** is retyped as `reference`, for example
+    `no-reply@`, `alerts@` or `newsletter@`. The check is `is_automated_address`,
+    which also decides which mail ingest drops, so a word is added to it only
+    if it can't be a person's name.
+  - **A cut-off DN** is retyped as `reference`.
 
 ## Merging two records by hand
 
