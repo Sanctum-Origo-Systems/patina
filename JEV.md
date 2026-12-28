@@ -8,10 +8,10 @@
 
 ```mermaid
 xychart-beta
-    title "Triage: Jev vs Incumbent (n=157 live)"
+    title "Triage: Jev vs Incumbent (n=163 live)"
     x-axis ["Agreed", "Disagreed", "Uncertain (fell back)"]
-    y-axis "Decisions" 0 --> 134
-    bar [21, 3, 133]
+    y-axis "Decisions" 0 --> 140
+    bar [21, 3, 139]
 ```
 
 ```mermaid
@@ -32,16 +32,16 @@ xychart-beta
 
 ## Counts
 
-- **Total entries:** 405
-- **Live entries:** 333
+- **Total entries:** 412
+- **Live entries:** 340
 - **Backfilled entries:** 72
-- **Date range:** 2026-07-03 to 2026-11-27
+- **Date range:** 2026-07-03 to 2026-12-28
 
 ## Triage Agreement
 
-- **Agreed:** 21 of 157
-- **Disagreed:** 3 of 157
-- **Uncertain (fell back):** 133 of 157
+- **Agreed:** 21 of 163
+- **Disagreed:** 3 of 163
+- **Uncertain (fell back):** 139 of 163
 - **When confident, agreed:** 21 of 24 — 88% (n=24 live)
 - **Disagreement breakdown:**
   - needs-decomposition-vs-rejected: 2
@@ -60,6 +60,7 @@ xychart-beta
 | 11/9 | 0 | 1 | 5 | 6 |
 | 11/16 | 6 | 1 | 22 | 29 |
 | 11/23 | 1 | 0 | 2 | 3 |
+| 12/28 | 0 | 0 | 6 | 6 |
 
 ## Auto-Merge Agreement
 
@@ -88,11 +89,11 @@ Live rows only; shadow and backfilled rows are excluded. A suggested band edge n
 | 0.35–0.5 | n=0 | — |
 | 0.5–0.65 | n=0 | — |
 | 0.65–0.85 | n=22 | 77% |
-| 0.85–1 | n=154 | 84% |
+| 0.85–1 | n=160 | 84% |
 
 - **Band:** 0.15–0.85 (from config)
-- **Suggested band edges:** no edge reaches 95% (n=177)
-- **Baseline:** always accept: 82%, n=177 vs Jev: 83%, n=177
+- **Suggested band edges:** no edge reaches 95% (n=183)
+- **Baseline:** always accept: 83%, n=183 vs Jev: 84%, n=183
 
 ### triage.needs_decomposition
 
@@ -102,12 +103,12 @@ Live rows only; shadow and backfilled rows are excluded. A suggested band edge n
 | 0.15–0.35 | n=40 | 8% |
 | 0.35–0.5 | n=26 | 8% |
 | 0.5–0.65 | n=33 | 15% |
-| 0.65–0.85 | n=57 | 46% |
+| 0.65–0.85 | n=63 | 48% |
 | 0.85–1 | n=12 | 75% |
 
 - **Band:** 0.35–0.85 (from config)
-- **Suggested band edges:** no edge reaches 95% (n=177)
-- **Baseline:** never decompose: 75%, n=177 vs Jev: 62%, n=177
+- **Suggested band edges:** no edge reaches 95% (n=183)
+- **Baseline:** never decompose: 73%, n=183 vs Jev: 62%, n=183
 
 ### auto-merge.meets_acceptance_criteria
 
@@ -164,4 +165,4 @@ xychart-beta
 
 ---
 
-*Generated at 2026-12-09 05:10 UTC*
+*Generated at 2026-12-28 05:10 UTC*
