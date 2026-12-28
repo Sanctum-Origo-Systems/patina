@@ -6,6 +6,7 @@ All people, organisations and DNs are fictitious, and every store is under tmp_p
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from contextlib import closing
 
@@ -42,7 +43,7 @@ def run(db_path):
 
     def _run(*args: str):
         return CliRunner().invoke(
-            app, ["entity", "repair-dn-names", *args, "--home", str(db_path.parent)]
+            app, ["entity", "repair-dn-names", "--home", str(db_path.parent), *args]
         )
 
     return _run
@@ -129,6 +130,48 @@ def test_dry_run_prints_the_plan_and_writes_nothing(db_conn, db_path, run):
     assert "new name: dbrook" in lines
     assert f"remove alias: {CUT_OFF}" in lines
     assert "--confirm" in lines[-1]
+    assert _rows(db_conn) == before
+    assert _backups(db_path) == []
+
+
+def test_dry_run_leaves_a_pending_wal_alone(db_conn, db_path, run):
+    """Committed rows left in the -wal by a crash must not be folded into the store file."""
+    _seed(db_conn, "e1", CUT_OFF, [CUT_OFF, DN])
+    db_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    db_conn.execute("PRAGMA wal_autocheckpoint=0")
+    _seed(db_conn, "e2", CUT_OFF, [CUT_OFF, DN_OTHER_PERSON])
+    # Copying the open files gives the state a killed writer leaves behind.
+    crashed = db_path.parent / "crashed"
+    crashed.mkdir()
+    for suffix in ("", "-wal"):
+        shutil.copy(f"{db_path}{suffix}", crashed / f"store.db{suffix}")
+    files = [crashed / "store.db", crashed / "store.db-wal"]
+    before = [f.read_bytes() for f in files]
+    assert before[1]
+
+    result = run("--home", str(crashed))
+
+    assert "Would repair 2 entity(ies)" in result.output
+    assert [f.read_bytes() for f in files] == before
+
+
+def test_confirm_on_a_locked_store_fails_cleanly(db_conn, db_path, run, monkeypatch):
+    _seed(db_conn, "e1", CUT_OFF, [CUT_OFF, DN])
+    before = _rows(db_conn)
+    db_conn.execute("BEGIN IMMEDIATE")
+
+    def _connect_without_waiting(path):
+        conn = connect(path)
+        conn.execute("PRAGMA busy_timeout=0")
+        return conn
+
+    monkeypatch.setattr("patina.cli.connect", _connect_without_waiting)
+    result = run("--confirm")
+    db_conn.rollback()
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "Repair failed, store unchanged: database is locked" in result.output
     assert _rows(db_conn) == before
     assert _backups(db_path) == []
 

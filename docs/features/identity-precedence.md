@@ -119,6 +119,10 @@ under "Manual review" and are never changed:
 - Entities with a cut-off name and neither a full DN nor a known full name. A
   handle or an email alone is not used as the new name.
 
+Stop any running ingest or heartbeat before `--confirm`: one that read the store
+earlier could write a cut-off alias back. If the store is locked, the command
+exits non-zero and changes nothing.
+
 `--confirm` prints the path of the backup it made. If there is nothing to
 repair, it says so and makes no backup.
 

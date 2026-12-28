@@ -1713,6 +1713,7 @@ def entity_repair_dn_names_cmd(
     import sqlite3
 
     from patina.maintenance import InvalidBackupError, repair_dn_names, restore_store
+    from patina.store import connect_readonly
 
     if confirm and restore is not None:
         typer.echo("Use either --confirm or --restore, not both.", err=True)
@@ -1732,11 +1733,16 @@ def entity_repair_dn_names_cmd(
         typer.echo(f"Restored {db_path} from {restore}")
         return
 
-    conn = connect(db_path)
     try:
-        result = repair_dn_names(conn, confirm=confirm)
-    finally:
-        conn.close()
+        # The preview must not even fold a pending -wal into the store file.
+        conn = connect(db_path) if confirm else connect_readonly(db_path)
+        try:
+            result = repair_dn_names(conn, confirm=confirm)
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error) as e:
+        typer.echo(f"Repair failed, store unchanged: {e}", err=True)
+        raise typer.Exit(1)
 
     repairs, review = result["repairs"], result["review"]
     if result["backup"]:
