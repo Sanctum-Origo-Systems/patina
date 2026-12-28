@@ -161,6 +161,14 @@ an Exchange DN or a bare email. Without `--confirm` it only shows its plan.
 - **Anything else**, such as a bare email or a cut-off DN with no full DN, is
   merged into the person it resolves to, or retyped as `reference`.
 
+## Pruning non-person entities
+
+`patina entity prune --non-person` deletes entities that never sent a message
+and whose name doesn't look like a person's. A person who holds a full DN and
+whose name only comes from a DN is kept: the full DN itself, its short name, or
+a cut-off DN. Such a name says nothing about who it is. The command prints how
+many were kept for this reason.
+
 ## Consumers
 
 - **`resolve_entity_id`** (`graph.py`) resolves Slack IDs first (phase 2), then
