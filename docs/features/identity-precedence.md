@@ -93,6 +93,50 @@ people at ingest, whichever of them arrives first:
 A handle that a source really sent as the sender's name is stored as an alias,
 so it still matches as a handle.
 
+## Splitting a mixed record
+
+`patina entity split <id>` (`split_dn_sink`) gives the messages of a record that
+mixes several people to the people they belong to. Without `--confirm` it only
+shows its plan, with a count for each kind of proof.
+
+- **A DN's owner** is the person who holds the same full DN (ignoring letter
+  case), or else the only person with the whole email address at the DN's end.
+  The rules are those of `fix-senders`: a match that would put two full DNs or
+  two Slack IDs on one person is refused. So is a match by email if the
+  person's own messages name another DN.
+- **A message moves** when it carries an owned `sender_dn`, a `sender_slack_id`
+  that exactly one person holds, or, for a calendar entry, an organizer given as
+  an owned DN or as an email address that exactly one person holds. If its keys
+  point at two people, it stays.
+- **Possibly the same person:** a match on a DN's short name, an organizer's
+  plain name, and any refused match, is only listed.
+- **Everything else stays** on the record, together with the DNs that have no
+  owner. No `reference` is created. When an owner appears later, a second run
+  moves their messages.
+- **Guesses:** a message that says nothing about its sender, in a channel where
+  all other messages of the record share one proven sender, is counted
+  separately. It moves only with `--include-guessed`.
+
+**What moves along:** the DN (to its owner, with alias provenance), the message's
+metadata and decisions, and queued actions about that message. **What stays:**
+claims, relationships, predictions and style data. They belong to the record as a
+whole, and nothing proves whose they are. All messages of a person who received
+some are marked unprocessed, so the next `patina extract` derives that
+person's claims again.
+
+**What is left of the record:** a record with no full DN and no Slack ID is
+nobody's, so no new mail goes to it. The split also removes the handles, emails
+and names that one other person holds from it. If exactly one identity would be
+left next to messages it doesn't account for, that person's next mail would
+claim them all. Then one or two DNs that have an owner stay on the record as
+well, so that it still counts as several people. New mail from such a DN goes to
+its owner.
+
+Stop any running ingest first. `--confirm` makes a backup, then writes
+everything in one transaction. If nothing changes, it makes no backup. Before it
+is run on the live store, the Observer posts the preview's counts and the Owner
+approves it.
+
 ## Repairing stored cut-off names and ID fragments
 
 Ingest no longer stores cut-off DNs, but entities created earlier may still
@@ -142,50 +186,6 @@ non-zero and leaves the store unchanged.
 
 Before `--confirm` is run on the live store, the Observer posts the dry-run
 output and the Owner approves it.
-
-## Splitting a mixed record
-
-`patina entity split <id>` (`split_dn_sink`) gives the messages of a record that
-mixes several people to the people they belong to. Without `--confirm` it only
-shows its plan, with a count for each kind of proof.
-
-- **A DN's owner** is the person who holds the same full DN (ignoring letter
-  case), or else the only person with the whole email address at the DN's end.
-  The rules are those of `fix-senders`: a match that would put two full DNs or
-  two Slack IDs on one person is refused. So is a match by email if the
-  person's own messages name another DN.
-- **A message moves** when it carries an owned `sender_dn`, a `sender_slack_id`
-  that exactly one person holds, or, for a calendar entry, an organizer given as
-  an owned DN or as an email address that exactly one person holds. If its keys
-  point at two people, it stays.
-- **Possibly the same person:** a match on a DN's short name, an organizer's
-  plain name, and any refused match, is only listed.
-- **Everything else stays** on the record, together with the DNs that have no
-  owner. No `reference` is created. When an owner appears later, a second run
-  moves their messages.
-- **Guesses:** a message that says nothing about its sender, in a channel where
-  all other messages of the record share one proven sender, is counted
-  separately. It moves only with `--include-guessed`.
-
-**What moves along:** the DN (to its owner, with alias provenance), the message's
-metadata and decisions, and queued actions about that message. **What stays:**
-claims, relationships, predictions and style data. They belong to the record as a
-whole, and nothing proves whose they are. All messages of a person who received
-some are marked unprocessed, so the next `patina extract` derives that
-person's claims again.
-
-**What is left of the record:** a record with no full DN and no Slack ID is
-nobody's, so no new mail goes to it. The split also removes the handles, emails
-and names that one other person holds from it. If exactly one identity would be
-left next to messages it doesn't account for, that person's next mail would
-claim them all. Then one or two DNs that have an owner stay on the record as
-well, so that it still counts as several people. New mail from such a DN goes to
-its owner.
-
-Stop any running ingest first. `--confirm` makes a backup, then writes
-everything in one transaction. If nothing changes, it makes no backup. Before it
-is run on the live store, the Observer posts the preview's counts and the Owner
-approves it.
 
 ## Cleaning up junk senders
 
