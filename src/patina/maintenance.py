@@ -21,6 +21,7 @@ from patina.graph import (
     dn_key,
     identifier_type,
     is_dn_label,
+    is_id_fragment,
     normalize_name,
     pin_genuine_name,
     resolve_entity_id,
@@ -2624,49 +2625,81 @@ def _known_full_name(aliases: list[str]) -> str | None:
     return min(names, key=lambda n: n[0])[1] if names else None
 
 
-def plan_dn_name_repairs(conn: sqlite3.Connection) -> dict:
-    """Plan the repair of cut-off DNs stored as names or aliases before #731. Writes nothing.
+def _holders_by_token(rows: Iterable[tuple[str, str, list[str]]]) -> dict[str, set[str]]:
+    """Entity IDs by each name and alias they hold, without case, platform prefix or ``@``."""
+    holders: dict[str, set[str]] = {}
+    for entity_id, name, aliases in rows:
+        for token in (name, *aliases):
+            holders.setdefault(_holder_key(token), set()).add(entity_id)
+    return holders
 
-    Only entities holding a cut-off DN are looked at. Their cut-off aliases are
-    removed, and a cut-off name is replaced by the first available of a known
-    full name, the short name of the full DN, or the full DN.
+
+def _holder_key(token: str) -> str:
+    return normalize_alias(token).strip().lstrip("@").casefold()
+
+
+def plan_dn_name_repairs(conn: sqlite3.Connection) -> dict:
+    """Plan the repair of names and aliases that came from an Exchange DN. Writes nothing.
+
+    Two kinds of entity are looked at: those holding a cut-off DN (stored before
+    #731), and those named by an ID fragment of their DN (#747). Cut-off aliases
+    are removed, and a cut-off or fragment name is replaced by the first
+    available of a known full name, the readable short name of the full DN, or
+    the full DN.
+
+    ``also_held_by`` lists the other entities that hold a new short name as a
+    name or alias. It is a hint for a person; nothing is merged.
 
     ``review`` lists the entities that are left alone: a multi-identity sink,
     whose cut-off name is its neutral label, and one with no usable new name.
     """
     repairs: list[dict] = []
     review: list[dict] = []
-    for r in conn.execute("SELECT id, name, aliases FROM entities ORDER BY id").fetchall():
-        aliases = [a for a in json.loads(r["aliases"] or "[]") if a]
+    entities = [
+        (r["id"], r["name"], [a for a in json.loads(r["aliases"] or "[]") if a])
+        for r in conn.execute("SELECT id, name, aliases FROM entities ORDER BY id")
+    ]
+    holders = _holders_by_token(entities)
+    for entity_id, name, aliases in entities:
         cut_off = [a for a in aliases if _is_cut_off_dn(a)]
-        name_is_cut_off = _is_cut_off_dn(r["name"])
-        if not cut_off and not name_is_cut_off:
+        replace_name = _is_cut_off_dn(name) or (
+            is_id_fragment(name.strip()) and is_dn_label(name, aliases)
+        )
+        if not cut_off and not replace_name:
             continue
 
         # One spelling per DN: letter case does not make another person.
         dns: dict[str, str] = {}
-        for token in sorted([r["name"], *aliases]):
+        for token in sorted([name, *aliases]):
             key = dn_key(token)
             if key:
                 dns.setdefault(key, normalize_alias(token).strip())
 
-        new_name = r["name"]
+        new_name = name
+        also_held_by: list[dict] = []
         reason = None
         if len(dns) > 1:
             reason = "different full DNs"
-        elif _is_multi_identity(r["name"], aliases):
+        elif _is_multi_identity(name, aliases):
             reason = "several Slack IDs"
-        elif name_is_cut_off:
-            label = dn_display_label(next(iter(dns.values()))) if dns else None
-            new_name = _known_full_name(aliases) or label
+        elif replace_name:
+            new_name = _known_full_name(aliases)
+            if new_name is None and dns:
+                new_name = dn_display_label(next(iter(dns.values())))
+                if dn_key(new_name) is None:
+                    same_dn = holders.get(next(iter(dns)), set())
+                    also_held_by = [
+                        {"id": other, "shares_full_dn": other in same_dn}
+                        for other in sorted(holders.get(_holder_key(new_name), set()) - {entity_id})
+                    ]
             if new_name is None:
                 reason = "no full DN or known full name"
 
         if reason:
             review.append(
                 {
-                    "id": r["id"],
-                    "name": r["name"],
+                    "id": entity_id,
+                    "name": name,
                     "reason": reason,
                     "dns": list(dns.values()),
                     "cut_off_aliases": cut_off,
@@ -2675,9 +2708,10 @@ def plan_dn_name_repairs(conn: sqlite3.Connection) -> dict:
             continue
         repairs.append(
             {
-                "id": r["id"],
-                "old_name": r["name"],
+                "id": entity_id,
+                "old_name": name,
                 "new_name": new_name,
+                "also_held_by": also_held_by,
                 "aliases": [a for a in aliases if a not in cut_off],
                 "removed_aliases": cut_off,
             }
@@ -2686,7 +2720,9 @@ def plan_dn_name_repairs(conn: sqlite3.Connection) -> dict:
 
 
 def repair_dn_names(conn: sqlite3.Connection, *, confirm: bool = False) -> dict:
-    """Repair cut-off DN names and aliases; see ``plan_dn_name_repairs`` for the rules.
+    """Repair names and aliases that came from an Exchange DN.
+
+    See ``plan_dn_name_repairs`` for the rules.
 
     Dry-run by default. With ``confirm`` the store is backed up before the first
     write. No other writer can get in between the backup, the plan and the

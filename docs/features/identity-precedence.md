@@ -74,8 +74,13 @@ on its own:
 
 A person known only by a DN is shown as the short name at its end
 (`…/CN=<guid>-DBROOK` → `dbrook`), or as the full DN if it has none
-(`dn_display_label`). This short name is a display label or a review
-suggestion. It never merges people at ingest, whichever of them arrives first:
+(`dn_display_label`). A piece of a machine ID (`…/CN=<guid>-1a2b3c4d-5e`) is
+not a short name to show, so that person is shown as the full DN.
+`is_id_fragment` recognizes such a piece: a GUID, whole or cut off after its
+first dash, or 10 to 32 hex digits without dashes, with at least one digit.
+
+This short name is a display label or a review suggestion. It never merges
+people at ingest, whichever of them arrives first:
 
 - It is never added to the aliases, including by `merge_entities`.
 - `is_dn_label` recognizes it: the name equals the short name of a DN the
@@ -88,11 +93,11 @@ suggestion. It never merges people at ingest, whichever of them arrives first:
 A handle that a source really sent as the sender's name is stored as an alias,
 so it still matches as a handle.
 
-## Repairing stored cut-off names
+## Repairing stored cut-off names and ID fragments
 
 Ingest no longer stores cut-off DNs, but entities created earlier may still
-have one as their name or among their aliases. `patina entity repair-dn-names`
-repairs them:
+have one as their name or among their aliases. Version 0.45.0 could also store
+an ID fragment as a name. `patina entity repair-dn-names` repairs both:
 
 ```bash
 patina entity repair-dn-names                          # dry run: writes nothing
@@ -101,17 +106,21 @@ patina entity repair-dn-names --restore <backup-path>  # undo
 ```
 
 The dry run prints each affected entity's ID, old name, new name and the
-aliases to remove.
+aliases to remove, and how many names end as a full DN.
 
 - **Aliases:** cut-off aliases are removed, and each removal is recorded in the
   alias provenance. Every other alias stays, including the full DN.
-- **Names:** a cut-off name becomes the first available of a known full name
-  among the aliases, the short name of the full DN, or the full DN itself. Any
-  other name is kept.
+- **Names:** a cut-off name or an ID fragment becomes the first available of a
+  known full name among the aliases, the readable short name of the full DN, or
+  the full DN itself. Any other name is kept, including a handle that looks
+  like a fragment but that a source really sent.
+- **Possibly the same person:** if another entity already holds the new short
+  name, the pair is listed with whether they share a full DN. The name is still
+  repaired, and it still matches nobody.
 - **Everything else** is unchanged. No entity is merged, deleted or given a new
   ID.
 
-Some entities that hold a cut-off DN need a person to decide. They are listed
+Some of these entities need a person to decide. They are listed
 under "Manual review" and are never changed:
 
 - Entities with different full DNs (ignoring letter case) or with several Slack
