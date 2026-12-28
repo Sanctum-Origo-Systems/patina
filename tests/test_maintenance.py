@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -19,6 +22,7 @@ from patina.graph import (
 from patina.graph import _name_type_rank as _graph_name_type_rank
 from patina.maintenance import (
     NON_PERSON_TOKENS,
+    InvalidBackupError,
     StaleSnapshotError,
     _collect_slack_ids,
     _find_person_shapes,
@@ -44,13 +48,14 @@ from patina.maintenance import (
     repair_multi_identity_names,
     repair_sink_handle_aliases,
     reprocess_observations,
+    restore_store,
     retype_organization_entities,
     rewire_entity_references,
     split_dn_sink,
     store_snapshot_token,
 )
 from patina.models import Claim, Entity, IngestionOutcome, Observation, Relationship
-from patina.store import record_alias_provenance
+from patina.store import connect, record_alias_provenance
 
 
 def _entity(eid, name, aliases=None):
@@ -280,6 +285,304 @@ def test_backup_store_creates_file(db_path):
     assert backup.exists()
     assert backup.stat().st_size > 0
     assert ".bak." in backup.name
+
+
+def _table_contents(path):
+    """Every row of every table, read through a newly opened connection."""
+    with closing(connect(path)) as conn:
+        tables = [
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        ]
+        return {
+            t: sorted(repr(tuple(r)) for r in conn.execute(f'SELECT * FROM "{t}"').fetchall())
+            for t in tables
+        }
+
+
+def _entity_names(path):
+    with closing(connect(path)) as conn:
+        return {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM entities")}
+
+
+def _wal(path):
+    return path.with_name(f"{path.name}-wal")
+
+
+def _shm(path):
+    return path.with_name(f"{path.name}-shm")
+
+
+@pytest.fixture
+def wal_conn(db_path):
+    """An open connection whose commits stay in the -wal file."""
+    conn = connect(db_path)
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    yield conn
+    conn.close()
+
+
+def test_backup_store_includes_rows_only_in_wal(db_path, wal_conn, tmp_path):
+    _insert_entity_raw(wal_conn, "e1", "Jordan Example")
+    # Guard: the row is not in the main file, so a plain file copy would lose it.
+    main_only = tmp_path / "main-only.db"
+    shutil.copyfile(db_path, main_only)
+    assert _entity_names(main_only) == {}
+
+    backup = backup_store(db_path)
+
+    assert re.fullmatch(r"store\.db\.bak\.\d{8}T\d{6}", backup.name)
+    assert _entity_names(backup) == {"e1": "Jordan Example"}
+
+
+def test_backup_store_is_standalone(db_path, wal_conn, tmp_path):
+    _insert_entity_raw(wal_conn, "e1", "Jordan Example")
+
+    backup = backup_store(db_path)
+
+    assert not _wal(backup).exists()
+    assert not _shm(backup).exists()
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    copy = alone / "copy.db"
+    shutil.copyfile(backup, copy)
+    with closing(sqlite3.connect(copy)) as conn:
+        assert conn.execute("SELECT id FROM entities").fetchall() == [("e1",)]
+        assert [f.name for f in alone.iterdir()] == ["copy.db"]
+
+
+def test_backup_store_excludes_uncommitted_rows(db_path, wal_conn):
+    _insert_entity_raw(wal_conn, "e1", "Jordan Example")
+    wal_conn.execute("UPDATE entities SET name = 'Uncommitted' WHERE id = 'e1'")
+    wal_conn.execute(
+        "INSERT INTO entities (id, type, name, aliases, metadata, first_seen, last_seen)"
+        " VALUES ('e2', 'person', 'Casey Example', '[]', '{}', '2025-01-01', '2025-01-01')"
+    )
+    assert wal_conn.in_transaction
+
+    backup = backup_store(db_path)
+
+    assert _entity_names(backup) == {"e1": "Jordan Example"}
+
+
+def test_backup_store_missing_store_raises(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(FileNotFoundError):
+        backup_store(empty / "store.db")
+    assert list(empty.iterdir()) == []
+
+
+def test_backup_store_failure_leaves_no_backup(tmp_path):
+    db = tmp_path / "store.db"
+    db.write_text("The quick brown fox " * 100)
+    with pytest.raises(sqlite3.DatabaseError):
+        backup_store(db)
+    assert list(tmp_path.glob("*.bak.*")) == []
+
+
+def test_backup_store_never_overwrites_an_earlier_backup(db_path, wal_conn):
+    first = backup_store(db_path)
+    _insert_entity_raw(wal_conn, "e1", "Jordan Example")
+    second = backup_store(db_path)
+
+    assert first != second
+    assert _entity_names(first) == {}
+    assert _entity_names(second) == {"e1": "Jordan Example"}
+
+
+# ── restore_store ────────────────────────────────────────────
+
+
+def _seed_restore_store(conn):
+    _insert_entity_raw(conn, "e1", "Zoë O'Example, Jr.", aliases=["zoe@example.com", "@zoë"])
+    record_alias_provenance(conn, "e1", "@zoë", adapter="slack", action="added")
+    insert_observation(conn, _obs("o1", "e1"))
+    conn.commit()
+
+
+def _change_store(conn):
+    conn.execute("UPDATE entities SET name = 'Changed', aliases = '[\"changed\"]' WHERE id = 'e1'")
+    conn.execute("UPDATE entity_alias_provenance SET alias = 'changed', action = 'removed'")
+    record_alias_provenance(conn, "e1", "late", adapter="slack", action="added")
+    _insert_entity_raw(conn, "e2", "Casey Example")
+    insert_observation(conn, _obs("o2", "e2"))
+    conn.commit()
+
+
+def test_restore_store_returns_to_backup_contents(db_path):
+    with closing(connect(db_path)) as conn:
+        _seed_restore_store(conn)
+    before = _table_contents(db_path)
+    backup = backup_store(db_path)
+    with closing(connect(db_path)) as conn:
+        _change_store(conn)
+    assert _table_contents(db_path) != before
+
+    restore_store(db_path, backup)
+
+    assert _table_contents(db_path) == before
+    with closing(connect(db_path)) as conn:
+        entities = conn.execute("SELECT id, name, aliases FROM entities").fetchall()
+        assert [(r["id"], r["name"], json.loads(r["aliases"])) for r in entities] == [
+            ("e1", "Zoë O'Example, Jr.", ["zoe@example.com", "@zoë"])
+        ]
+        provenance = conn.execute("SELECT alias, action FROM entity_alias_provenance").fetchall()
+        assert [tuple(r) for r in provenance] == [("@zoë", "added")]
+
+
+def test_restore_store_with_connection_open_and_later_commits_in_wal(db_path, wal_conn):
+    _seed_restore_store(wal_conn)
+    before = _table_contents(db_path)
+    backup = backup_store(db_path)
+    _change_store(wal_conn)
+    assert _wal(db_path).stat().st_size > 0
+    assert _shm(db_path).exists()
+
+    restore_store(db_path, backup)
+
+    assert _table_contents(db_path) == before
+    # The connection that was open throughout sees the restored data too.
+    assert [r["id"] for r in wal_conn.execute("SELECT id FROM entities")] == ["e1"]
+    with closing(connect(db_path)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_restore_store_does_not_replay_leftover_wal(db_path, wal_conn, tmp_path):
+    """-wal and -shm files left by a crashed process, with no connection open."""
+    _seed_restore_store(wal_conn)
+    before = _table_contents(db_path)
+    backup = backup_store(db_path)
+    _change_store(wal_conn)
+    crashed = tmp_path / "crashed"
+    crashed.mkdir()
+    db = crashed / "store.db"
+    for src, dest in ((db_path, db), (_wal(db_path), _wal(db))):
+        shutil.copyfile(src, dest)
+    # Windows locks part of an open -shm; SQLite rebuilds it from the -wal anyway.
+    _shm(db).write_bytes(b"\0" * 32768)
+
+    restore_store(db, backup)
+
+    assert _table_contents(db) == before
+    with closing(connect(db)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_restore_store_missing_backup_raises(db_path, wal_conn):
+    _seed_restore_store(wal_conn)
+    before = _table_contents(db_path)
+    missing = db_path.with_name("missing.db")
+
+    with pytest.raises(FileNotFoundError):
+        restore_store(db_path, missing)
+
+    assert _table_contents(db_path) == before
+    assert not missing.exists()
+
+
+def _make_invalid_backup(kind, good, path):
+    data = good.read_bytes()
+    if kind == "empty":
+        path.write_bytes(b"")
+    elif kind == "text":
+        path.write_text("The quick brown fox " * 500)
+    elif kind == "truncated":
+        path.write_bytes(data[: len(data) // 2])
+    elif kind == "corrupted":
+        # Keep page 1, so only the integrity check can notice the damage.
+        path.write_bytes(data[:4096] + b"\xff" * (len(data) - 4096))
+    else:
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("CREATE TABLE notes (body TEXT)")
+            conn.commit()
+
+
+@pytest.mark.parametrize("kind", ["empty", "text", "truncated", "corrupted", "foreign"])
+def test_restore_store_rejects_invalid_backup(db_path, wal_conn, tmp_path, kind):
+    _seed_restore_store(wal_conn)
+    good = backup_store(db_path)
+    _change_store(wal_conn)
+    bad = tmp_path / "bad.db"
+    _make_invalid_backup(kind, good, bad)
+    # The later commits are only in the -wal, and must survive the rejection there.
+    main_only = tmp_path / "main-only.db"
+    shutil.copyfile(db_path, main_only)
+    assert "e2" not in _entity_names(main_only)
+    before = _table_contents(db_path)
+
+    with pytest.raises(InvalidBackupError):
+        restore_store(db_path, bad)
+
+    assert _table_contents(db_path) == before
+    assert _entity_names(db_path) == {"e1": "Changed", "e2": "Casey Example"}
+
+
+def test_restore_store_rejects_backup_with_pending_wal(db_path, wal_conn, tmp_path):
+    """Another live store is not a standalone backup: its -wal commits would be lost."""
+    _insert_entity_raw(wal_conn, "e1", "Jordan Example")
+    target = tmp_path / "target.db"
+    with pytest.raises(InvalidBackupError, match="-wal"):
+        restore_store(target, db_path)
+    assert not target.exists()
+
+
+def test_restore_store_rejects_store_as_its_own_backup(db_path):
+    with pytest.raises(InvalidBackupError, match="same file"):
+        restore_store(db_path, db_path)
+
+
+def test_restore_store_keeps_backup_and_can_repeat(db_path):
+    with closing(connect(db_path)) as conn:
+        _seed_restore_store(conn)
+    before = _table_contents(db_path)
+    backup = backup_store(db_path)
+    backup_bytes = backup.read_bytes()
+
+    for _ in range(2):
+        with closing(connect(db_path)) as conn:
+            _change_store(conn)
+        restore_store(db_path, backup)
+        assert _table_contents(db_path) == before
+        assert backup.read_bytes() == backup_bytes
+        assert not _wal(backup).exists()
+        assert not _shm(backup).exists()
+
+
+def test_restore_store_accepts_wal_mode_file_copy(db_path):
+    """Backups made by the earlier file-copy implementation are still in WAL mode."""
+    with closing(connect(db_path)) as conn:
+        _seed_restore_store(conn)
+    before = _table_contents(db_path)
+    backup = db_path.with_name("store.db.bak.20250101T000000")
+    shutil.copy2(db_path, backup)
+    with closing(connect(db_path)) as conn:
+        _change_store(conn)
+
+    restore_store(db_path, backup)
+
+    assert _table_contents(db_path) == before
+    assert not _wal(backup).exists()
+
+
+def test_restore_store_raises_when_store_is_locked(db_path, monkeypatch):
+    import patina.maintenance as maintenance
+
+    backup = backup_store(db_path)
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        maintenance.sqlite3,
+        "connect",
+        lambda *args, **kwargs: real_connect(*args, **{"timeout": 0.05, **kwargs}),
+    )
+    with closing(connect(db_path)) as writer:
+        _insert_entity_raw(writer, "e1", "Jordan Example")
+        writer.execute("UPDATE entities SET name = 'Casey Example'")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            restore_store(db_path, backup)
+        writer.commit()
+
+    assert _entity_names(db_path) == {"e1": "Casey Example"}
 
 
 # ── rewire_entity_references ────────────────────────────────
