@@ -66,6 +66,11 @@ on its own:
 - When nobody holds an incoming DN, no weaker match (email, handle or name)
   joins the sender to an entity that holds a different DN. Only a shared Slack
   ID does.
+- `find_dedup_candidates` never groups entities with different full DNs, also
+  not through a third entity. A name, handle, email or Slack ID that such
+  entities share groups nobody. They are listed under `needs_review` as
+  "different full DNs", with any entity without a DN that shares the token. An
+  entity that holds several full DNs is never merged ("multiple full DNs").
 - If several entities already hold the same DN (a split record), ingest always
   picks one of them and never adds another: a single person before a sink, then
   the best display name, then the oldest.

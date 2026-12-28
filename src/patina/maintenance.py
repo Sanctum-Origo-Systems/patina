@@ -982,6 +982,8 @@ def _find_person_shapes(
         ent_slack, other_slack = _collect_slack_ids(ent_tokens), _collect_slack_ids(other_tokens)
         if ent_slack and other_slack and ent_slack.isdisjoint(other_slack):
             return "conflicting Slack IDs"
+        if len(dn_keys(ent_tokens + other_tokens)) > 1:
+            return REASON_DIFFERENT_DNS
         return None
 
     for ent in singles:
@@ -1053,7 +1055,15 @@ def _find_person_shapes(
     return pairs, review, excluded
 
 
+REASON_DIFFERENT_DNS = "different full DNs"
+
+
 def find_dedup_candidates(conn: sqlite3.Connection) -> dict:
+    """Group records that are the same person, and list the unclear ones for review.
+
+    A full DN identifies one person, so records with different full DNs are
+    never grouped, also not through a third record (#757).
+    """
     rows = conn.execute("SELECT id, name, aliases FROM entities WHERE is_owner = 0").fetchall()
 
     entities = []
@@ -1076,6 +1086,8 @@ def find_dedup_candidates(conn: sqlite3.Connection) -> dict:
         all_tokens = [ent["name"]] + ent["aliases"]
         if len(_collect_slack_ids(all_tokens)) > 1:
             needs_review.append({**ent, "reason": "multiple Slack IDs"})
+        elif len(dn_keys(all_tokens)) > 1:
+            needs_review.append({**ent, "reason": "multiple full DNs"})
         else:
             clean.append(ent)
 
@@ -1136,6 +1148,7 @@ def find_dedup_candidates(conn: sqlite3.Connection) -> dict:
             {
                 "slack_ids": _collect_slack_ids(all_tokens),
                 "emails": _collect_emails(all_tokens),
+                "dns": dn_keys(all_tokens),
             }
         )
 
@@ -1170,7 +1183,9 @@ def find_dedup_candidates(conn: sqlite3.Connection) -> dict:
     parent = list(range(len(entities)))
     group_slack = [h["slack_ids"].copy() for h in entity_hard_ids]
     group_emails = [h["emails"].copy() for h in entity_hard_ids]
+    group_dns = [h["dns"].copy() for h in entity_hard_ids]
     blocked_slack_conflict: set[int] = set()
+    dn_conflict: set[int] = set()
 
     def _find(x: int) -> int:
         while parent[x] != x:
@@ -1187,16 +1202,25 @@ def find_dedup_candidates(conn: sqlite3.Connection) -> dict:
             blocked_slack_conflict.add(a)
             blocked_slack_conflict.add(b)
             return
+        if len(group_dns[ra] | group_dns[rb]) > 1:
+            dn_conflict.update((a, b))
+            return
         ea, eb = group_emails[ra], group_emails[rb]
         if ea and eb and ea.isdisjoint(eb):
             return
         parent[ra] = rb
         group_slack[rb] |= sa
         group_emails[rb] |= ea
+        group_dns[rb] |= group_dns[ra]
 
     pair_match: dict[tuple[int, int], str] = {}
     for ident, indices in ident_map.items():
         if len(indices) < 2:
+            continue
+        if len(set().union(*(entity_hard_ids[i]["dns"] for i in indices))) > 1:
+            # Different people share this token, so it can't say which of them a
+            # record without a DN is. Equal DNs are still grouped by the DN itself.
+            dn_conflict.update(indices)
             continue
         for j in range(1, len(indices)):
             a, b = indices[0], indices[j]
@@ -1226,6 +1250,8 @@ def find_dedup_candidates(conn: sqlite3.Connection) -> dict:
     for indices in groups_map.values():
         if len(indices) == 1 and indices[0] in blocked_slack_conflict:
             needs_review.append({**entities[indices[0]], "reason": "conflicting Slack IDs"})
+    for i in sorted(dn_conflict):
+        needs_review.append({**entities[i], "reason": REASON_DIFFERENT_DNS})
 
     candidates = []
     for indices in groups_map.values():
@@ -1316,60 +1342,58 @@ def find_dedup_candidates(conn: sqlite3.Connection) -> dict:
     return {"candidates": candidates, "needs_review": needs_review}
 
 
-def _merge_aliases_collide(
-    conn: sqlite3.Connection,
-    keep_id: str,
-    drop_id: str,
-    *,
-    extra_exclude_ids: set[str] | None = None,
-    drop_override: dict | None = None,
-) -> bool:
-    keep = conn.execute("SELECT name, aliases FROM entities WHERE id = ?", (keep_id,)).fetchone()
-    if not keep:
-        return False
+def _load_records(conn: sqlite3.Connection, entity_id: str | None = None) -> dict[str, dict]:
+    """ID, name and aliases of every entity, or of one."""
+    where, args = ("", ()) if entity_id is None else (" WHERE id = ?", (entity_id,))
+    return {
+        r["id"]: {"id": r["id"], "name": r["name"], "aliases": json.loads(r["aliases"] or "[]")}
+        for r in conn.execute(f"SELECT id, name, aliases FROM entities{where}", args)
+    }
 
-    if drop_override:
-        drop_name = drop_override["name"]
-        drop_aliases = set(drop_override.get("aliases", []))
+
+def _dedup_merge(
+    conn: sqlite3.Connection, records: dict[str, dict], keep_id: str, drop_id: str, *, dry_run: bool
+) -> dict:
+    """Merge two entities, or preview it, and keep *records* in step either way."""
+    merge_result = merge_entities(conn, keep_id, drop_id, dry_run=dry_run)
+    keep, drop = records[keep_id], records.pop(drop_id)
+    if dry_run:
+        # The same aliases as merge_entities would store.
+        gained = list(drop["aliases"])
+        if not is_dn_label(drop["name"], drop["aliases"]):
+            gained.append(drop["name"])
+        gained = pin_genuine_name(keep["name"], keep["aliases"], gained)
+        keep["aliases"] = list(set(keep["aliases"] + gained))
     else:
-        drop = conn.execute(
-            "SELECT name, aliases FROM entities WHERE id = ?", (drop_id,)
-        ).fetchone()
-        if not drop:
-            return False
-        drop_name = drop["name"]
-        drop_aliases = set(json.loads(drop["aliases"] or "[]"))
+        records.update(_load_records(conn, keep_id))
+    return merge_result
 
-    keep_aliases = set(json.loads(keep["aliases"] or "[]"))
-    new_aliases = (drop_aliases | {drop_name}) - keep_aliases - {keep["name"]}
 
-    exclude_ids = {keep_id, drop_id}
-    if extra_exclude_ids:
-        exclude_ids |= extra_exclude_ids
-    rows = conn.execute("SELECT id, name, aliases FROM entities").fetchall()
-    for alias in new_aliases:
-        norm = _normalize_for_dedup(alias)
-        if not norm:
-            continue
-        for r in rows:
-            if r["id"] in exclude_ids:
-                continue
-            if _normalize_for_dedup(r["name"]) == norm:
-                return True
-            for stored in json.loads(r["aliases"] or "[]"):
-                if _normalize_for_dedup(stored) == norm:
-                    return True
-    return False
+def _merge_aliases_collide(records: dict[str, dict], keep: dict, drop: dict) -> bool:
+    """True when a third entity holds a name or alias that *keep* would gain."""
+    gained = {drop["name"], *drop["aliases"]} - {keep["name"], *keep["aliases"]}
+    norms = {norm for norm in map(_normalize_for_dedup, gained) if norm}
+    return any(
+        _normalize_for_dedup(token) in norms
+        for r in records.values()
+        if r["id"] not in (keep["id"], drop["id"])
+        for token in (r["name"], *r["aliases"])
+    )
+
+
+def _holds_different_dns(*records: dict) -> bool:
+    return len(dn_keys(t for r in records for t in (r["name"], *r["aliases"]))) > 1
 
 
 def _pre_merge_slack_drops(
     conn: sqlite3.Connection,
+    records: dict[str, dict],
     drops: list[dict],
     result: dict,
     match_id: str,
     *,
     dry_run: bool = False,
-) -> tuple[list[dict], set[str]]:
+) -> list[dict]:
     """Merge drop entities that share a Slack ID with each other.
 
     When a dedup group has multiple drops sharing a Slack ID, merge them
@@ -1377,10 +1401,10 @@ def _pre_merge_slack_drops(
     keep-vs-drop merge sees only one drop holding that Slack ID and the
     alias collision with the now-deleted entity disappears.
 
-    Returns (remaining_drops, folded_entity_ids).
+    Returns the remaining drops.
     """
     if len(drops) < 2:
-        return drops, set()
+        return drops
 
     drop_slack_ids: list[set[str]] = []
     for d in drops:
@@ -1409,7 +1433,6 @@ def _pre_merge_slack_drops(
         groups.setdefault(_find(i), []).append(i)
 
     remaining: list[dict] = []
-    folded_ids: set[str] = set()
     for indices in groups.values():
         if len(indices) == 1:
             remaining.append(drops[indices[0]])
@@ -1427,41 +1450,42 @@ def _pre_merge_slack_drops(
             group_drops,
             key=lambda d: (_name_type_rank(d["name"]), -obs_counts[d["id"]]),
         )
-        sub_keep = sorted_drops[0]
+        sub_keep_id = sorted_drops[0]["id"]
 
         for sub_drop in sorted_drops[1:]:
-            mr = merge_entities(conn, sub_keep["id"], sub_drop["id"], dry_run=dry_run)
+            if _holds_different_dns(records[sub_keep_id], records[sub_drop["id"]]):
+                result["needs_review"].append({**sub_drop, "reason": REASON_DIFFERENT_DNS})
+                continue
+            mr = _dedup_merge(conn, records, sub_keep_id, sub_drop["id"], dry_run=dry_run)
             mr["match_identifier"] = match_id
             result["merges"].append(mr)
             result["entities_merged"] += 1
-            folded_ids.add(sub_drop["id"])
 
-        if dry_run:
-            merged_aliases = set(sub_keep.get("aliases", []))
-            for sub_drop in sorted_drops[1:]:
-                merged_aliases |= set(sub_drop.get("aliases", []))
-                merged_aliases.add(sub_drop["name"])
-            remaining.append(
-                {
-                    "id": sub_keep["id"],
-                    "name": sub_keep["name"],
-                    "aliases": list(merged_aliases),
-                }
-            )
-        else:
-            row = conn.execute(
-                "SELECT id, name, aliases FROM entities WHERE id = ?", (sub_keep["id"],)
-            ).fetchone()
-            if row:
-                remaining.append(
-                    {
-                        "id": row["id"],
-                        "name": row["name"],
-                        "aliases": json.loads(row["aliases"] or "[]"),
-                    }
-                )
+        remaining.append(records[sub_keep_id])
 
-    return remaining, folded_ids
+    return remaining
+
+
+def _collision_outcome(keep: dict, drop: dict, shape_tag: dict) -> tuple[str, dict] | None:
+    """Where a pair with an alias collision is reported, or None if it may still merge."""
+    keep_tokens = [keep["name"]] + keep["aliases"]
+    drop_tokens = [drop["name"]] + drop["aliases"]
+    keep_slacks, drop_slacks = _collect_slack_ids(keep_tokens), _collect_slack_ids(drop_tokens)
+    if keep_slacks & drop_slacks:
+        # One shared Slack ID proves the pair, unless either side brings something else.
+        same_emails = _collect_emails(keep_tokens) == _collect_emails(drop_tokens)
+        if same_emails and keep_slacks == drop_slacks:
+            return None
+        return "needs_review", {**drop, "reason": "alias collision", **shape_tag}
+    if keep_slacks and drop_slacks:
+        return "needs_review", {**drop, "reason": "conflicting Slack IDs", **shape_tag}
+    return "skipped", {
+        "keep_id": keep["id"],
+        "keep_name": keep["name"],
+        "drop_id": drop["id"],
+        "drop_name": drop["name"],
+        "reason": "alias collision",
+    }
 
 
 def dedup_entities(
@@ -1470,10 +1494,16 @@ def dedup_entities(
     dry_run: bool = False,
     snapshot_token: str | None = None,
 ) -> dict:
+    """Merge the groups found by ``find_dedup_candidates``.
+
+    A preview takes the same steps on an in-memory copy of the names and
+    aliases, so it proposes what a real run does.
+    """
     if not dry_run:
         _check_snapshot_token(conn, snapshot_token)
     dedup_result = find_dedup_candidates(conn)
     candidates = dedup_result["candidates"]
+    records = _load_records(conn)
 
     result = {
         "groups": len(candidates),
@@ -1484,74 +1514,44 @@ def dedup_entities(
     }
 
     for group in candidates:
-        keep = group["keep"]
+        keep_id = group["keep"]["id"]
         match_id = group.get("match_identifier", "")
         shape_tag = {"shape": group["shape"]} if group.get("shape") else {}
-        drops = list(group["drop"])
+        drops = _pre_merge_slack_drops(
+            conn, records, list(group["drop"]), result, match_id, dry_run=dry_run
+        )
 
-        drops, folded_ids = _pre_merge_slack_drops(conn, drops, result, match_id, dry_run=dry_run)
-
-        for drop in drops:
-            if not dry_run:
-                drop_row = conn.execute(
-                    "SELECT id, name, aliases FROM entities WHERE id = ?",
-                    (drop["id"],),
-                ).fetchone()
-                if not drop_row:
+        pending = [d["id"] for d in drops]
+        while pending:
+            collisions: list[tuple[str, dict]] = []
+            merged_before = result["entities_merged"]
+            retry = []
+            for drop_id in pending:
+                keep, drop = records[keep_id], records[drop_id]
+                # Earlier merges can bring in a DN, so look at the current records.
+                if _holds_different_dns(keep, drop):
+                    result["needs_review"].append(
+                        {**drop, "reason": REASON_DIFFERENT_DNS, **shape_tag}
+                    )
                     continue
-                drop = {
-                    "id": drop_row["id"],
-                    "name": drop_row["name"],
-                    "aliases": json.loads(drop_row["aliases"] or "[]"),
-                }
-
-            collide_kw: dict = {}
-            if folded_ids:
-                collide_kw["extra_exclude_ids"] = folded_ids
-                if dry_run:
-                    collide_kw["drop_override"] = drop
-
-            if _merge_aliases_collide(conn, keep["id"], drop["id"], **collide_kw):
-                keep_tokens = [keep["name"]] + keep.get("aliases", [])
-                drop_tokens = [drop["name"]] + drop.get("aliases", [])
-                shared_slacks = _collect_slack_ids(keep_tokens) & _collect_slack_ids(drop_tokens)
-                if shared_slacks:
-                    keep_emails = _collect_emails(keep_tokens)
-                    drop_emails = _collect_emails(drop_tokens)
-                    extra_keep = keep_emails - drop_emails
-                    extra_drop = drop_emails - keep_emails
-                    keep_slacks = _collect_slack_ids(keep_tokens)
-                    drop_slacks = _collect_slack_ids(drop_tokens)
-                    extra_keep_slacks = keep_slacks - shared_slacks
-                    extra_drop_slacks = drop_slacks - shared_slacks
-                    if extra_keep or extra_drop or extra_keep_slacks or extra_drop_slacks:
-                        result["needs_review"].append(
-                            {**drop, "reason": "alias collision", **shape_tag}
-                        )
+                if _merge_aliases_collide(records, keep, drop):
+                    outcome = _collision_outcome(keep, drop, shape_tag)
+                    if outcome is not None:
+                        collisions.append(outcome)
+                        retry.append(drop_id)
                         continue
-                else:
-                    keep_slacks = _collect_slack_ids(keep_tokens)
-                    drop_slacks = _collect_slack_ids(drop_tokens)
-                    if keep_slacks and drop_slacks:
-                        result["needs_review"].append(
-                            {**drop, "reason": "conflicting Slack IDs", **shape_tag}
-                        )
-                    else:
-                        result["skipped"].append(
-                            {
-                                "keep_id": keep["id"],
-                                "keep_name": keep["name"],
-                                "drop_id": drop["id"],
-                                "drop_name": drop["name"],
-                                "reason": "alias collision",
-                            }
-                        )
-                    continue
-            merge_result = merge_entities(conn, keep["id"], drop["id"], dry_run=dry_run)
-            merge_result["match_identifier"] = match_id
-            merge_result["shape"] = group.get("shape")
-            result["merges"].append(merge_result)
-            result["entities_merged"] += 1
+                merge_result = _dedup_merge(conn, records, keep_id, drop_id, dry_run=dry_run)
+                merge_result["match_identifier"] = match_id
+                merge_result["shape"] = group.get("shape")
+                result["merges"].append(merge_result)
+                result["entities_merged"] += 1
+
+            # A collision can go away once the other holder in the group is merged.
+            if result["entities_merged"] == merged_before:
+                for key, entry in collisions:
+                    result[key].append(entry)
+                break
+            pending = retry
 
     return result
 
