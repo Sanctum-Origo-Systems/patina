@@ -14,9 +14,12 @@ from pathlib import Path
 from patina.graph import _SLACK_ID_PAT as _SLACK_ID_RE
 from patina.graph import (
     IDENTIFIER_PRECEDENCE,
+    _dn_trailing_handle,
     _is_multi_identity,
     identifier_type,
+    is_dn_label,
     normalize_name,
+    pin_genuine_name,
     resolve_entity_id,
 )
 from patina.graph import _name_type_rank as _graph_name_type_rank
@@ -353,18 +356,6 @@ def _is_junk_sender_name(name: str) -> bool:
     return False
 
 
-_DN_HANDLE_RE = re.compile(
-    r"/cn=[0-9a-f]{8}(?:-?[0-9a-f]{4}){3}-?[0-9a-f]{12}-(?P<handle>[^/=,]+)$",
-    re.IGNORECASE,
-)
-
-
-def _dn_trailing_handle(dn: str) -> str | None:
-    """Return the handle after the GUID in an Exchange DN, e.g. ...CN=<guid>-DBROOK."""
-    m = _DN_HANDLE_RE.search(dn.strip())
-    return m.group("handle") if m else None
-
-
 _DN_SMTP_RE = re.compile(
     r"/cn=(?P<smtp>[^/\s]+@[^/\s]+)$",
     re.IGNORECASE,
@@ -531,7 +522,12 @@ def merge_entities(
 
     keep_aliases = json.loads(keep["aliases"] or "[]")
     drop_aliases = json.loads(drop["aliases"] or "[]")
-    merged_aliases = list(set(keep_aliases + drop_aliases + [drop["name"]]))
+    # A short name taken from a DN is a display label, never an alias (#731).
+    gained_tokens = list(drop_aliases)
+    if not is_dn_label(drop["name"], drop_aliases):
+        gained_tokens.append(drop["name"])
+    gained_tokens = pin_genuine_name(keep["name"], keep_aliases, gained_tokens)
+    merged_aliases = list(set(keep_aliases + gained_tokens))
 
     obs_count = conn.execute(
         "SELECT COUNT(*) AS c FROM observations WHERE sender_entity_id = ?",
@@ -930,6 +926,14 @@ def _find_person_shapes(
         first_name_holders_of_key = [
             h for h in first_name_handle_holders.get(key, []) if h["id"] != ent["id"]
         ]
+        if is_dn_label(ent["name"], ent["aliases"]):
+            # A short name taken from a DN only suggests a match (#731). A shared
+            # full DN is left to the identifier grouping in find_dedup_candidates.
+            others = holders + first_name_holders_of_key
+            own_dns = _collect_dns(tokens)
+            if others and not any(own_dns & _collect_dns(o["aliases"]) for o in others):
+                _review(ent, SHAPE_HANDLE_ALIAS, "short name taken from a DN", others)
+            continue
         if len(holders) + len(first_name_holders_of_key) > 1:
             _review(
                 ent,
@@ -997,8 +1001,13 @@ def find_dedup_candidates(conn: sqlite3.Connection) -> dict:
     if not entities:
         return {"candidates": [], "needs_review": needs_review}
 
+    # A name that is only a short name taken from a DN never groups entities (#731).
+    dn_label_ids = {e["id"] for e in entities if is_dn_label(e["name"], e["aliases"])}
+
     name_by_handle: dict[str, list[dict]] = {}
     for ent in entities:
+        if ent["id"] in dn_label_ids:
+            continue
         key = ent["name"].strip().lower()
         if _HANDLE_RE.match(key) and not _SLACK_ID_RE.match(key.upper()):
             name_by_handle.setdefault(key, []).append(ent)
@@ -1039,7 +1048,8 @@ def find_dedup_candidates(conn: sqlite3.Connection) -> dict:
     ident_map: dict[str, list[int]] = {}
     for i, ent in enumerate(entities):
         seen: set[str] = set()
-        for token in [ent["name"]] + ent["aliases"]:
+        name_tokens = [] if ent["id"] in dn_label_ids else [ent["name"]]
+        for token in name_tokens + ent["aliases"]:
             if _is_truncated_dn(token):
                 continue
             key = token.strip().lower()
@@ -1783,10 +1793,11 @@ def fix_junk_senders(
     for ent in all_entities:
         if ent["id"] in junk_ids:
             continue
+        ent_aliases = json.loads(ent["aliases"] or "[]")
         norm = _normalize_for_dedup(ent["name"])
-        if norm and len(norm) > 2:
+        if norm and len(norm) > 2 and not is_dn_label(ent["name"], ent_aliases):
             norm_lookup.setdefault(norm, ent["id"])
-        for alias in json.loads(ent["aliases"] or "[]"):
+        for alias in ent_aliases:
             anorm = _normalize_for_dedup(alias)
             if anorm and len(anorm) > 2:
                 norm_lookup.setdefault(anorm, ent["id"])
@@ -2460,7 +2471,7 @@ def repair_sink_handle_aliases(
         if _is_multi_identity(r["name"], aliases):
             sinks.append((r, aliases))
             continue
-        tokens = [r["name"], *aliases]
+        tokens = aliases if is_dn_label(r["name"], aliases) else [r["name"], *aliases]
         for a in tokens:
             key = _graph_normalize(normalize_alias(a))
             if key:

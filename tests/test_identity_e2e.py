@@ -23,7 +23,7 @@ import patina
 import patina.ingest as ingest_module
 from patina.adapters.outlook_mcp import OutlookMcpAdapter
 from patina.cli import app
-from patina.graph import _is_multi_identity, normalize_name, resolve_entity_id
+from patina.graph import _is_multi_identity, get_entity, normalize_name, resolve_entity_id
 from patina.ingest import ingest_live
 from patina.maintenance import (
     dedup_entities,
@@ -54,8 +54,8 @@ DN_DANA = f"{TRUNC_DN}/CN=RECIPIENTS/CN={_GUID}-DBROOK"
 DN_RILEY = f"{TRUNC_DN}/CN=RECIPIENTS/CN={_GUID}-RSTONE"
 DN_CASEY = f"{TRUNC_DN}/CN=RECIPIENTS/CN={_GUID}-CVALE"
 
-# Exchange DNs with the "(FYDIBOHF23SPDLT)" suffix: ingest names their senders
-# after the truncated DN before the "(", so unrelated people share that name.
+# Exchange DNs with the "(FYDIBOHF23SPDLT)" suffix: unrelated people share the
+# truncated DN before the "(", which ingest never stores (#731).
 PAREN_TRUNC_DN = "/O=EXAMPLEORG/OU=EXCHANGE ADMINISTRATIVE GROUP"
 _PAREN_PREFIX = f"{PAREN_TRUNC_DN} (FYDIBOHF23SPDLT)/CN=RECIPIENTS/CN={_GUID}"
 PAREN_DN_DANA = f"{_PAREN_PREFIX}-DBROOK"
@@ -136,8 +136,8 @@ OUTLOOK_EMAILS = [
     _email(10, DN_DANA, senders=[DN_DANA]),
     _email(11, DN_RILEY, senders=[DN_RILEY]),
     _email(12, DN_CASEY, senders=[DN_CASEY]),
-    # DN-only senders with the "(...)" suffix: one entity per DN, both named
-    # after the same truncated DN (#459/#468)
+    # DN-only senders with the "(...)" suffix: one entity per DN, each shown as
+    # its DN's short name (#459/#468/#731)
     _email(13, PAREN_DN_DANA, senders=[PAREN_DN_DANA]),
     _email(14, PAREN_DN_RILEY, senders=[PAREN_DN_RILEY]),
     _email(30, "riley.stone@example.com", "Riley Stone"),
@@ -616,7 +616,12 @@ def test_at_handle_and_bare_handle_resolve_to_one_entity_496(identity_store):
             for t in [r["name"], *json.loads(r["aliases"] or "[]")]
         )
     ]
-    assert holders == [dana]
+    # The sender known only by PAREN_DN_DANA is shown as "dbrook" too, but that is a
+    # display label taken from the DN: the entity does not hold the handle (#731).
+    labelled = _holder(conn, PAREN_DN_DANA)
+    assert get_entity(conn, labelled).name == "dbrook"
+    assert _aliases(conn, labelled) == [PAREN_DN_DANA]
+    assert sorted(holders) == sorted([dana, labelled])
 
     calendar_row = conn.execute(
         "SELECT sender_entity_id FROM observations WHERE channel_id = 'calendar:M21'"
@@ -631,14 +636,13 @@ def test_truncated_dn_shared_by_unrelated_people_never_merges_459_468(identity_s
     paren_riley = _holder(conn, PAREN_DN_RILEY)
     unrelated = {paren_dana, paren_riley}
 
-    # Two people's DN-only emails left two entities sharing the truncated DN
-    rows = conn.execute(
-        "SELECT id, name, aliases FROM entities WHERE id IN (?, ?)", (paren_dana, paren_riley)
-    ).fetchall()
-    assert len(rows) == 2
-    for r in rows:
-        assert r["name"] == PAREN_TRUNC_DN
-        assert PAREN_TRUNC_DN in json.loads(r["aliases"])
+    # Two people's DN-only emails left two entities, neither holding the text both
+    # DNs share before the "(" (#731)
+    assert len(unrelated) == 2
+    assert get_entity(conn, paren_dana).name == "dbrook"
+    assert get_entity(conn, paren_riley).name == "rstone"
+    for eid in unrelated:
+        assert PAREN_TRUNC_DN not in _aliases(conn, eid)
 
     assert resolve_entity_id(conn, PAREN_TRUNC_DN) is None
     assert resolve_entity_id(conn, PAREN_TRUNC_DN, [PAREN_TRUNC_DN]) is None

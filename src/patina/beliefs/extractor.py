@@ -12,7 +12,7 @@ import re
 import subprocess
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -123,11 +123,13 @@ def _resolve_entity_id(
     owner_entity_id: str | None = None,
     owner_match_names: set[str] | None = None,
 ) -> str | None:
-    from patina.graph import normalize_name, resolve_entity_id
+    from patina.graph import identifier_type, normalize_name, resolve_entity_id
 
     if not name or not name.strip():
         return None
     name = name.strip()
+    if identifier_type(name) is None:  # A cut-off DN names nobody, not even the owner.
+        return None
 
     if owner_entity_id and owner_match_names:
         if name.lower() in owner_match_names or normalize_name(name) in owner_match_names:
@@ -141,10 +143,11 @@ def _resolve_single_token_name(
     token: str,
     batch_names: set[str],
     *,
+    batch_sender_ids: Collection[str | None] = (),
     owner_entity_id: str | None = None,
     owner_match_names: set[str] | None = None,
 ) -> str | None:
-    from patina.graph import normalize_name
+    from patina.graph import is_dn_label, normalize_name
 
     token_lower = token.strip().lower()
     if not token_lower:
@@ -154,7 +157,7 @@ def _resolve_single_token_name(
         if token_lower in owner_match_names:
             return owner_entity_id
 
-    rows = conn.execute("SELECT id, name FROM entities WHERE is_owner = 0").fetchall()
+    rows = conn.execute("SELECT id, name, aliases FROM entities WHERE is_owner = 0").fetchall()
 
     candidates = []
     for r in rows:
@@ -163,6 +166,11 @@ def _resolve_single_token_name(
         if not parts:
             continue
         if parts[0] == token_lower:
+            # A short name taken from a DN only stands for a sender of this batch (#731).
+            if r["id"] not in batch_sender_ids and is_dn_label(
+                r["name"], json.loads(r["aliases"] or "[]")
+            ):
+                continue
             if r["name"].lower() in batch_names or norm in batch_names:
                 candidates.append(r["id"])
 
@@ -176,6 +184,7 @@ def _resolve_entity_in_batch(
     name: str,
     batch_names: set[str],
     *,
+    batch_sender_ids: Collection[str | None] = (),
     owner_entity_id: str | None = None,
     owner_match_names: set[str] | None = None,
 ) -> str | None:
@@ -187,6 +196,7 @@ def _resolve_entity_in_batch(
             conn,
             name,
             batch_names,
+            batch_sender_ids=batch_sender_ids,
             owner_entity_id=owner_entity_id,
             owner_match_names=owner_match_names,
         )
@@ -284,14 +294,26 @@ def _upsert_entity(
     adapter: str | None = None,
     observation_id: str | None = None,
 ) -> tuple[str, int]:
-    from patina.graph import normalize_name, record_added_aliases, resolve_entity_id
+    from patina.graph import (
+        identifier_type,
+        is_dn_label,
+        normalize_name,
+        record_added_aliases,
+        resolve_entity_id,
+    )
 
     name = name.strip()
-    if not _is_plausible_person_name(name):
+    # A DN given as the name can only find the entity that holds the full DN. It
+    # never creates one, and a cut-off DN is never matched or stored (#731).
+    name_kind = identifier_type(name)
+    is_dn_name = name_kind in (None, "dn")
+    if not is_dn_name and not _is_plausible_person_name(name):
         return "", 0
+    if aliases:
+        aliases = [a for a in aliases if identifier_type(a.strip()) is not None]
 
     if owner_entity_id and owner_match_names:
-        incoming = {name.lower(), normalize_name(name)}
+        incoming = {name.lower(), normalize_name(name)} if name_kind else set()
         if aliases:
             for a in aliases:
                 incoming.add(a.lower())
@@ -308,6 +330,8 @@ def _upsert_entity(
         ]
 
     existing_id = resolve_entity_id(conn, name, aliases)
+    if is_dn_name:
+        return existing_id or "", 0
     if existing_id:
         collisions = 0
         if aliases:
@@ -336,11 +360,15 @@ def _upsert_entity(
 
     if _is_single_token_name(name):
         token_lower = name.strip().lower()
-        rows = conn.execute("SELECT id, name FROM entities WHERE is_owner = 0").fetchall()
+        rows = conn.execute("SELECT id, name, aliases FROM entities WHERE is_owner = 0").fetchall()
         candidates = []
         for r in rows:
             parts = normalize_name(r["name"]).split()
-            if parts and parts[0] == token_lower:
+            if (
+                parts
+                and parts[0] == token_lower
+                and not is_dn_label(r["name"], json.loads(r["aliases"] or "[]"))
+            ):
                 candidates.append(r["id"])
         if len(candidates) == 1:
             return candidates[0], 0
@@ -728,6 +756,7 @@ def extract_beliefs(
                     if collisions:
                         _count(source, "alias_collisions", collisions)
 
+            batch_sender_ids = {row["sender_entity_id"] for row in batch}
             batch_names: set[str] = set()
             for row in batch:
                 sender = row["sender_name"]
@@ -750,6 +779,7 @@ def extract_beliefs(
                     conn,
                     subject_name,
                     batch_names,
+                    batch_sender_ids=batch_sender_ids,
                     owner_entity_id=owner_entity_id,
                     owner_match_names=owner_match_names,
                 )
@@ -783,6 +813,7 @@ def extract_beliefs(
                     conn,
                     rel.get("subject", ""),
                     batch_names,
+                    batch_sender_ids=batch_sender_ids,
                     owner_entity_id=owner_entity_id,
                     owner_match_names=owner_match_names,
                 )
@@ -790,6 +821,7 @@ def extract_beliefs(
                     conn,
                     rel.get("object", ""),
                     batch_names,
+                    batch_sender_ids=batch_sender_ids,
                     owner_entity_id=owner_entity_id,
                     owner_match_names=owner_match_names,
                 )
@@ -828,6 +860,7 @@ def extract_beliefs(
                     conn,
                     subject_name,
                     batch_names,
+                    batch_sender_ids=batch_sender_ids,
                     owner_entity_id=owner_entity_id,
                     owner_match_names=owner_match_names,
                 )

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 from patina.models import Claim, Entity, Observation, Relationship
 from patina.owner import normalize_alias
@@ -11,6 +11,10 @@ from patina.store import record_alias_provenance
 
 _SLACK_ID_PAT = re.compile(r"^[UW](?=[A-Z0-9]*\d)[A-Z0-9]{8,10}$")
 _DN_CN_PAT = re.compile(r"(^|/)CN=")
+_DN_HANDLE_RE = re.compile(
+    r"/cn=[0-9a-f]{8}(?:-?[0-9a-f]{4}){3}-?[0-9a-f]{12}-(?P<handle>[^/=,]+)$",
+    re.IGNORECASE,
+)
 
 # --- Identity contract (#444/#447/#511) ---
 # Identifier types, strongest first. This is the single source of truth for
@@ -60,6 +64,56 @@ def identifier_type(
     return "handle"
 
 
+def dn_key(token: str) -> str | None:
+    """Comparison key of a full DN: the whole string without case, else None."""
+    clean = normalize_alias(token).strip()
+    return clean.casefold() if identifier_type(clean) == "dn" else None
+
+
+def dn_keys(tokens: Iterable[str]) -> set[str]:
+    """Comparison keys of the full DNs among *tokens*."""
+    return {key for key in (dn_key(t) for t in tokens if t) if key}
+
+
+def _dn_trailing_handle(dn: str) -> str | None:
+    """Return the handle after the GUID in an Exchange DN, e.g. ...CN=<guid>-DBROOK."""
+    m = _DN_HANDLE_RE.search(dn.strip())
+    return m.group("handle") if m else None
+
+
+def _dn_short_name(dn: str) -> str | None:
+    """Short name at the end of a full DN, without case; None if it is not a plain handle."""
+    handle = (_dn_trailing_handle(dn) or "").strip()
+    if not handle or identifier_type(handle) != "handle":
+        return None
+    return handle.casefold()
+
+
+def dn_display_label(dn: str) -> str:
+    """How a person known only by a full DN is shown: its short name, else the DN."""
+    return _dn_short_name(dn) or dn
+
+
+def is_dn_label(name: str, aliases: Iterable[str]) -> bool:
+    """True when *name* is only a short name taken from a DN among *aliases* (#731).
+
+    Such a name is a display label and never matches anyone. A handle that a
+    source really sent is also stored as an alias, so it is not a label.
+    """
+    key = name.strip().casefold()
+    held = [normalize_alias(a).strip() for a in aliases if a]
+    return any(_dn_short_name(a) == key for a in held) and not any(
+        a.lstrip("@").casefold() == key for a in held
+    )
+
+
+def pin_genuine_name(name: str, held: list[str], gained: list[str]) -> list[str]:
+    """*gained*, plus *name* when a gained DN would make a genuine name look like a label."""
+    if is_dn_label(name, [*held, *gained]) and not is_dn_label(name, held):
+        return [*gained, name]
+    return gained
+
+
 def identifier_rank(name: str) -> int:
     """Precedence rank of *name* (0 = strongest); non-identifiers rank last."""
     kind = identifier_type(name)
@@ -84,6 +138,19 @@ def _name_type_rank(
     return _DISPLAY_ORDER.index(kind)
 
 
+def _display_rank(name: str, aliases: list[str]) -> float:
+    """``_name_type_rank`` for choosing an entity's name at ingest (#731).
+
+    A short name taken from a DN only replaces a DN, and a cut-off DN loses to
+    everything, including the full DN.
+    """
+    if identifier_type(name) is None:
+        return len(_DISPLAY_ORDER)
+    if is_dn_label(name, aliases):
+        return _DISPLAY_ORDER.index("dn") - 0.5
+    return _name_type_rank(name)
+
+
 def _is_multi_identity(name: str, aliases: list[str]) -> bool:
     """True when tokens contain >1 distinct Slack ID or DN — a known sink.
 
@@ -99,8 +166,8 @@ def _is_multi_identity(name: str, aliases: list[str]) -> bool:
         upper_clean = clean.upper()
         if _SLACK_ID_PAT.match(upper_clean):
             slack_ids.add(upper_clean)
-        elif identifier_type(clean) == "dn":
-            dns.add(upper_clean)
+        elif (key := dn_key(clean)) is not None:
+            dns.add(key)
     return len(slack_ids) > 1 or len(dns) > 1
 
 
@@ -118,6 +185,9 @@ def _sole_single_identity_holder(matches: set[str], multi_matches: set[str]) -> 
 
 def normalize_name(name: str) -> str:
     name = name.strip().lstrip("@")
+    # A DN is one whole string: an "@" or "," in it separates nothing (#731).
+    if identifier_type(name) in (None, "dn"):
+        return name.casefold()
     if "@" in name:
         name = name.split("@")[0]
     if "," in name:
@@ -125,6 +195,35 @@ def normalize_name(name: str) -> str:
         if len(parts) == 2:
             name = f"{parts[1]} {parts[0]}"
     return name.lower().strip()
+
+
+def _row_aliases(row: sqlite3.Row) -> list[str]:
+    return json.loads(row["aliases"] or "[]")
+
+
+def _name_matches(row: sqlite3.Row, normalized: str) -> bool:
+    """True when the stored name is *normalized* and not just a label taken from a DN."""
+    return normalize_name(row["name"]) == normalized and not is_dn_label(
+        row["name"], _row_aliases(row)
+    )
+
+
+def _pick_dn_holder(holders: list[sqlite3.Row]) -> str:
+    """The entity a DN goes to when *holders* all hold it (an already-split record).
+
+    Always picks one, so a split record never gains another entity: a single
+    person before a sink, then the best display name, then the oldest.
+    """
+    best = min(
+        holders,
+        key=lambda r: (
+            _is_multi_identity(r["name"], _row_aliases(r)),
+            _display_rank(r["name"], _row_aliases(r)),
+            r["first_seen"] or "",
+            r["id"],
+        ),
+    )
+    return best["id"]
 
 
 def resolve_entity_id(
@@ -135,16 +234,25 @@ def resolve_entity_id(
     if not name or not name.strip():
         return None
 
-    if identifier_type(name.strip()) is None:
-        return None
+    # A DN is matched only as a whole string (phase 2b). A cut-off DN, or a short
+    # name taken from a DN, is no identifier: it skips only the name phases.
+    name_kind = identifier_type(normalize_alias(name).strip())
+    match_by_name = name_kind not in (None, "dn") and not is_dn_label(name, aliases or [])
+    incoming_dns = dn_keys([name, *(aliases or [])])
 
     non_owner_rows = None
 
     # --- Phase 1: Exact name match (ambiguity-safe) ---
-    rows = conn.execute(
-        "SELECT id FROM entities WHERE name = ? AND is_owner = 0",
-        (name,),
-    ).fetchall()
+    rows = []
+    if match_by_name:
+        rows = [
+            r
+            for r in conn.execute(
+                "SELECT id, name, aliases FROM entities WHERE name = ? AND is_owner = 0",
+                (name,),
+            )
+            if not is_dn_label(r["name"], _row_aliases(r))
+        ]
 
     # --- Phase 2: Slack ID priority lookup (ambiguity-safe) ---
     if aliases:
@@ -197,18 +305,33 @@ def resolve_entity_id(
                             return clean[0]["id"]
                         return None
 
+    # --- Phase 2b: Full DNs, compared as whole strings without case ---
+    dn_holding_ids: set[str] = set()
+    if incoming_dns:
+        dn_rows = conn.execute(
+            "SELECT id, name, aliases, first_seen FROM entities WHERE is_owner = 0"
+        ).fetchall()
+        held_dns = {r["id"]: dn_keys([r["name"], *_row_aliases(r)]) for r in dn_rows}
+        for key in sorted(incoming_dns):
+            holders = [r for r in dn_rows if key in held_dns[r["id"]]]
+            if holders:
+                return _pick_dn_holder(holders)
+        # Nobody holds the incoming DN, so whoever holds a DN holds another one.
+        # Two different DNs are two people: no weaker match below may join them.
+        dn_holding_ids = {eid for eid, held in held_dns.items() if held}
+
     # --- Phase 3: Exact name match ambiguity check ---
     name_clean = normalize_alias(name)
-    normalized = normalize_name(name_clean)
+    normalized = normalize_name(name_clean) if match_by_name else ""
 
-    if len(rows) == 1:
+    if len(rows) == 1 and rows[0]["id"] not in dn_holding_ids:
         if not (normalized and len(normalized) > 2):
             return rows[0]["id"]
         if non_owner_rows is None:
             non_owner_rows = conn.execute(
                 "SELECT id, name, aliases FROM entities WHERE is_owner = 0"
             ).fetchall()
-        norm_count = sum(1 for r in non_owner_rows if normalize_name(r["name"]) == normalized)
+        norm_count = sum(1 for r in non_owner_rows if _name_matches(r, normalized))
         if norm_count <= 1:
             return rows[0]["id"]
 
@@ -221,9 +344,9 @@ def resolve_entity_id(
 
         name_matches: set[str] = set()
         for r in non_owner_rows:
-            if normalize_name(r["name"]) == normalized:
+            if _name_matches(r, normalized):
                 name_matches.add(r["id"])
-        if len(name_matches) == 1:
+        if len(name_matches) == 1 and not name_matches & dn_holding_ids:
             return name_matches.pop()
 
         if not name_matches:
@@ -239,10 +362,10 @@ def resolve_entity_id(
                             multi_matches.add(r["id"])
                         break
             holder = _sole_single_identity_holder(alias_matches, multi_matches)
-            if holder is not None:
+            if holder is not None and holder not in dn_holding_ids:
                 return holder
 
-    # --- Phase 5: Provided non-Slack-ID aliases, in IDENTIFIER_PRECEDENCE order ---
+    # --- Phase 5: Remaining provided aliases, in IDENTIFIER_PRECEDENCE order ---
     if aliases:
         if non_owner_rows is None:
             non_owner_rows = conn.execute(
@@ -254,14 +377,15 @@ def resolve_entity_id(
                 continue
             stripped = normalize_alias(alias)
             kind = identifier_type(stripped)
-            # Slack IDs were handled in phase 2; truncated DNs are not identifiers.
-            if kind is None or kind == "slack_id":
+            # Slack IDs and full DNs were handled in phases 2 and 2b; truncated
+            # DNs are not identifiers.
+            if kind is None or kind in _OPAQUE_IDENTIFIERS:
                 continue
             ranked.append((IDENTIFIER_PRECEDENCE.index(kind), stripped))
         ranked.sort(key=lambda item: item[0])
         for rank, stripped in ranked:
-            # Only handles get the sink guard; a sink's DNs and absorbed emails
-            # still resolve to it until split_dn_sink routes them (#485).
+            # Only handles get the sink guard; a sink's absorbed emails still
+            # resolve to it until split_dn_sink routes them (#485).
             is_handle = IDENTIFIER_PRECEDENCE[rank] == "handle"
             matches: set[str] = set()
             multi_matches_2: set[str] = set()
@@ -274,7 +398,7 @@ def resolve_entity_id(
                             multi_matches_2.add(r["id"])
                         break
             holder = _sole_single_identity_holder(matches, multi_matches_2)
-            if holder is not None:
+            if holder is not None and holder not in dn_holding_ids:
                 return holder
             if matches:
                 continue
@@ -282,9 +406,9 @@ def resolve_entity_id(
             if norm_alias and len(norm_alias) > 2:
                 name_matches_2: set[str] = set()
                 for r in non_owner_rows:
-                    if normalize_name(r["name"]) == norm_alias:
+                    if _name_matches(r, norm_alias):
                         name_matches_2.add(r["id"])
-                if len(name_matches_2) == 1:
+                if len(name_matches_2) == 1 and not name_matches_2 & dn_holding_ids:
                     return name_matches_2.pop()
 
     return None
@@ -369,14 +493,14 @@ _STRONG_IDENTIFIERS = frozenset({"slack_id", "dn", "email"})
 
 
 def _strong_identifiers(tokens: list[str]) -> set[str]:
-    """Slack IDs, DNs and emails among *tokens*, prefix-stripped."""
+    """Slack IDs, DNs (as ``dn_key``) and emails among *tokens*, prefix-stripped."""
     result: set[str] = set()
     for token in tokens:
         if not token:
             continue
         stripped = normalize_alias(token)
         if identifier_type(stripped) in _STRONG_IDENTIFIERS:
-            result.add(stripped)
+            result.add(dn_key(stripped) or stripped)
     return result
 
 
@@ -431,6 +555,23 @@ def _merge_on_ingest(
         )
 
 
+def _drop_cut_off_dns(entity: Entity) -> None:
+    """Keep a cut-off DN out of an incoming person's name and aliases (#731).
+
+    A cut-off name gives way to the display label of the full DN it came with.
+    A multi-identity sink keeps its cut-off DN as a neutral name.
+    """
+    if _is_multi_identity(entity.name, entity.aliases):
+        return
+    entity.aliases = [
+        a for a in entity.aliases if a and identifier_type(normalize_alias(a).strip()) is not None
+    ]
+    if identifier_type(entity.name.strip()) is None:
+        full = sorted(a for a in entity.aliases if dn_key(a))
+        if full:
+            entity.name = dn_display_label(normalize_alias(full[0]).strip())
+
+
 def upsert_entity(
     conn: sqlite3.Connection,
     entity: Entity,
@@ -438,6 +579,8 @@ def upsert_entity(
     adapter: str | None = None,
     observation_id: str | None = None,
 ) -> None:
+    _drop_cut_off_dns(entity)
+
     # IDs outrank names: no name-only re-resolve may override this match (#555).
     existing_id = resolve_entity_id(conn, entity.name, entity.aliases)
 
@@ -472,13 +615,20 @@ def upsert_entity(
         merged_aliases = list(set(existing_aliases + new_aliases))
         # A sink keeps its name and never collects the incoming name (#547).
         if not _is_multi_identity(name, merged_aliases):
-            if _name_type_rank(entity.name) < _name_type_rank(name):
-                new_aliases = new_aliases + [name]
+            if _display_rank(entity.name, entity.aliases) < _display_rank(name, existing_aliases):
+                if identifier_type(name) and not is_dn_label(name, existing_aliases):
+                    new_aliases = new_aliases + [name]
                 name = entity.name
-            elif entity.name != name:
-                new_aliases = new_aliases + _strip_foreign_slack_ids(
-                    conn, [entity.name], existing_id
-                )
+            else:
+                if (
+                    entity.name != name
+                    and identifier_type(entity.name)
+                    and not is_dn_label(entity.name, entity.aliases)
+                ):
+                    new_aliases = new_aliases + _strip_foreign_slack_ids(
+                        conn, [entity.name], existing_id
+                    )
+                new_aliases = pin_genuine_name(name, existing_aliases, new_aliases)
             merged_aliases = list(set(existing_aliases + new_aliases))
         conn.execute(
             "UPDATE entities SET name = ?, aliases = ?, last_seen = ? WHERE id = ?",
@@ -507,12 +657,20 @@ def upsert_entity(
         if _is_multi_identity(existing["name"], existing_aliases):
             new_aliases = _sink_held_id_aliases(existing["name"], existing_aliases, new_aliases)
         merged_aliases = list(set(existing_aliases + new_aliases))
-        if _is_multi_identity(existing["name"], merged_aliases):
+        if (
+            _is_multi_identity(existing["name"], merged_aliases)
+            or _display_rank(existing["name"], existing_aliases)
+            < _display_rank(entity.name, entity.aliases)
+            # Another spelling of the DN it is already shown as.
+            or (dn_key(existing["name"]) and dn_key(entity.name))
+        ):
             name = existing["name"]
-        elif _name_type_rank(existing["name"]) < _name_type_rank(entity.name):
-            name = existing["name"]
+            new_aliases = pin_genuine_name(name, existing_aliases, new_aliases)
         else:
             name = entity.name
+            if dn_key(existing["name"]):
+                new_aliases = new_aliases + [existing["name"]]
+        merged_aliases = list(set(existing_aliases + new_aliases))
         conn.execute(
             "UPDATE entities SET name = ?, aliases = ?, last_seen = ? WHERE id = ?",
             (name, json.dumps(merged_aliases), entity.last_seen, entity.id),

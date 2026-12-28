@@ -16,8 +16,11 @@ from patina.extraction import (
     is_non_person_sender,
 )
 from patina.graph import (
+    _is_multi_identity,
     count_entities,
     count_observations,
+    dn_keys,
+    get_entity,
     insert_observation,
     upsert_entity,
 )
@@ -166,6 +169,20 @@ def ingest_from_export(zip_path: Path, *, home: Path | None = None) -> dict:
         conn.close()
 
 
+def _owner_dns(conn, owner_entity_id: str | None, owner_identifiers: set[str]) -> set[str]:
+    """Keys of the owner's full DNs, from config and from the owner entity itself.
+
+    ``resolve_entity_id`` never returns the owner, so ingest matches these
+    itself. A multi-identity owner entity may hold other people's DNs, so its
+    own are not used.
+    """
+    keys = dn_keys(owner_identifiers)
+    owner = get_entity(conn, owner_entity_id) if owner_entity_id else None
+    if owner is not None and not _is_multi_identity(owner.name, owner.aliases):
+        keys |= dn_keys([owner.name, *owner.aliases])
+    return keys
+
+
 def _ingest_messages(
     conn,
     messages: list[ChatMessage],
@@ -181,6 +198,7 @@ def _ingest_messages(
 
     owner_identifiers = get_owner_identifiers(home)
     owner_entity_id = get_owner_entity_id(conn)
+    owner_dns = _owner_dns(conn, owner_entity_id, owner_identifiers)
 
     for msg in messages:
         obs_id = _obs_id(source, msg.channel_id, msg.thread_id, msg.timestamp)
@@ -223,7 +241,9 @@ def _ingest_messages(
         sender_tokens = {msg.user_id}
         if msg.user_name:
             sender_tokens.add(msg.user_name)
-        is_owner_match = bool(owner_identifiers & sender_tokens)
+        is_owner_match = bool(
+            owner_identifiers & sender_tokens or owner_dns & dn_keys(sender_tokens)
+        )
 
         if is_owner_match and owner_entity_id:
             sender_id = owner_entity_id
@@ -237,6 +257,7 @@ def _ingest_messages(
             if is_owner_match:
                 mark_entity_as_owner(conn, sender_id)
                 owner_entity_id = sender_id
+                owner_dns = _owner_dns(conn, owner_entity_id, owner_identifiers)
 
         entity_ids_seen.add(sender_id)
 

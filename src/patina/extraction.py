@@ -162,9 +162,22 @@ def extract_sender_entity(
     source_family: str = "slack",
     conn: sqlite3.Connection | None = None,
 ) -> Entity | None:
+    from patina.graph import dn_display_label, identifier_type
     from patina.maintenance import is_organization
 
+    # A DN sent as the name is an identifier, not a display name: a full one is
+    # kept whole as an alias, a cut-off one is dropped (#731).
+    name_dn = None
+    if user_name and user_name.strip().upper().startswith(("/O=", "CN=")):
+        if identifier_type(user_name.strip()) == "dn":
+            name_dn = user_name.strip()
+            if identifier_type(user_id.strip()) is None:
+                user_id = name_dn
+        user_name = None
+
     aliases = [user_id]
+    if name_dn:
+        aliases.append(name_dn)
     if source_family == "slack":
         aliases.append(f"slack:{user_id}")
 
@@ -174,6 +187,10 @@ def extract_sender_entity(
             user_name = cleaned
 
     canonical_name = user_name or user_id
+    is_dn_only = not user_name and identifier_type(user_id.strip()) == "dn"
+    if is_dn_only:
+        # Display only: the label is never added to the aliases used for matching.
+        canonical_name = dn_display_label(user_id.strip())
 
     if user_name and "," in user_name:
         parts = [p.strip() for p in user_name.split(",", 1)]
@@ -184,7 +201,8 @@ def extract_sender_entity(
     if user_name and user_name != user_id:
         aliases.append(user_name)
 
-    entity_type = "organization" if is_organization(canonical_name) else "person"
+    is_org = not is_dn_only and is_organization(canonical_name)
+    entity_type = "organization" if is_org else "person"
 
     entity_id = _make_id("person", user_id)
 
