@@ -1249,10 +1249,15 @@ def entity_merge_cmd(
     keep: str = typer.Argument(..., help="Entity ID to keep"),
     drop: str = typer.Argument(..., help="Entity ID to merge into keep and delete"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without writing"),
+    unproven: bool = typer.Option(
+        False,
+        "--unproven",
+        help="Merge although the records share no full directory name, email address or Slack ID",
+    ),
     home: Path | None = typer.Option(None, "--home", help="Custom home directory"),
 ) -> None:
     """Merge entity DROP into KEEP, rewiring all references."""
-    from patina.maintenance import backup_store, merge_entities
+    from patina.maintenance import backup_store, check_merge, merge_entities
 
     db_path = get_db_path(home)
     if not db_path.exists():
@@ -1294,6 +1299,20 @@ def entity_merge_cmd(
         keep_row = keep_rows[0]
         drop_row = drop_rows[0]
 
+        check = check_merge(conn, keep_row["id"], drop_row["id"])
+        if check["refused"]:
+            typer.echo(f"Refused: {check['refused']}. Nothing was changed.", err=True)
+            raise typer.Exit(1)
+        if check["shared"]:
+            typer.echo(f"Shared: {', '.join(check['shared'])}")
+        else:
+            typer.echo("No shared identifier: nothing proves that both are the same person.")
+            if not unproven:
+                typer.echo("If you know that they are, add --unproven to merge them.")
+                if not dry_run:
+                    typer.echo("Nothing was changed.", err=True)
+                    raise typer.Exit(1)
+
         if not dry_run:
             backup_path = backup_store(db_path)
             typer.echo(f"Backup: {backup_path}")
@@ -1301,6 +1320,8 @@ def entity_merge_cmd(
         result = merge_entities(conn, keep_row["id"], drop_row["id"], dry_run=dry_run)
 
         mode = "Would merge" if dry_run else "Merged"
+        if dry_run and not check["shared"] and not unproven:
+            mode = "Would merge, only with --unproven,"
         typer.echo(f"{mode} '{result['drop_name']}' into '{result['keep_name']}'")
         typer.echo(f"  Observations: {result['observations_moved']}")
         typer.echo(f"  Claims: {result['claims_moved']}")
