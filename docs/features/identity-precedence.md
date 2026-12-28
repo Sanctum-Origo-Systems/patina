@@ -39,8 +39,12 @@ A legacy Exchange DN cut off before its `CN=` component, such as
 Many unrelated senders share it. `identifier_type` returns `None` for it, and
 `identifier_rank` ranks it after every identifier. As a result:
 
-- `resolve_entity_id` returns `None` for a truncated-DN name, and skips
-  truncated-DN aliases when matching.
+- A truncated-DN name (one cut off at its first `(`, for example) skips only
+  the name phases of `resolve_entity_id`. The Slack ID and alias phases still
+  run, so the full DN among the aliases finds its holder. With no matching
+  Slack ID or alias the result is `None`, even if a stored entity has that same
+  truncated name. Truncated-DN aliases are never matched.
+- Ingest never stores the cut-off text as a new person's name or alias.
 - `find_dedup_candidates` / `dedup_entities` never group entities on a shared
   truncated DN.
 - `repair_multi_identity_names` uses a truncated DN (or the neutral
@@ -49,16 +53,54 @@ Many unrelated senders share it. `identifier_type` returns `None` for it, and
 - `_name_type_rank` never ranks a truncated DN above an identifier. It shares
   the last slot with the full DN.
 
+## Full DNs are compared as whole strings
+
+A full DN identifies one person. Two DNs are the same only if the whole
+strings are equal, ignoring letter case (`dn_key`). No part of a DN is matched
+on its own:
+
+- `…/CN=dbrook@example.com` and `…/CN=dbrook@example.org` are two people.
+  `normalize_name` does not cut a DN at `@` or reorder it at `,`.
+- DNs that end in the same short name under different organisations are two
+  people.
+- When nobody holds an incoming DN, no weaker match (email, handle or name)
+  joins the sender to an entity that holds a different DN. Only a shared Slack
+  ID does.
+- If several entities already hold the same DN (a split record), ingest always
+  picks one of them and never adds another: a single person before a sink, then
+  the best display name, then the oldest.
+
+### Short names from a DN are display labels
+
+A person known only by a DN is shown as the short name at its end
+(`…/CN=<guid>-DBROOK` → `dbrook`), or as the full DN if it has none
+(`dn_display_label`). This short name is a display label or a review
+suggestion. It never merges people at ingest, whichever of them arrives first:
+
+- It is never added to the aliases, including by `merge_entities`.
+- `is_dn_label` recognizes it: the name equals the short name of a DN the
+  entity holds, and no alias carries it. `resolve_entity_id` and
+  `find_dedup_candidates` do not match on such a name. If a full-name person
+  holds the same handle, dedup lists the pair under `needs_review`.
+- It only ever replaces a DN as the displayed name. Any real name that arrives
+  with the same DN replaces it.
+
+A handle that a source really sent as the sender's name is stored as an alias,
+so it still matches as a handle.
+
 ## Consumers
 
-- **`resolve_entity_id`** (`graph.py`) resolves Slack IDs first (phase 2).
-  Phase 5 tries the remaining aliases in precedence order: full DN, then email,
-  then handle, then display name. If every alias matches a different entity,
-  the strongest type wins.
+- **`resolve_entity_id`** (`graph.py`) resolves Slack IDs first (phase 2), then
+  full DNs (phase 2b), and only then names. Phase 5 tries the remaining aliases
+  in precedence order: email, then handle, then display name. If every alias
+  matches a different entity, the strongest type wins.
 - **Ingest** (`ingest.py`) builds sender entities with
   `extract_sender_entity` and stores them with `upsert_entity`. Both call
   `resolve_entity_id`, so ingest follows the same contract and has no ordering
-  of its own.
+  of its own. The owner is never resolved, so `_ingest_messages` matches the
+  owner's DNs itself, with the same whole-string comparison.
+- **`_upsert_entity`** (`beliefs/extractor.py`) given a DN as the name returns
+  the entity that holds the full DN, and otherwise creates nothing.
 - **`split_dn_sink`** (`maintenance.py`) routes each observation by its
   strongest available key: `sender_slack_id`, then `sender_dn`. The calendar
   organizer, a display name, is tried last. For each full-DN alias, the
