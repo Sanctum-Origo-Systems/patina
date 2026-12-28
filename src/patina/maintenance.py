@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 from collections.abc import Iterable
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -37,6 +38,10 @@ _PROVENANCE_ADAPTER = "maintenance"
 
 class StaleSnapshotError(Exception):
     """The store was modified between preview and confirm runs."""
+
+
+class InvalidBackupError(Exception):
+    """The file is not a backup that the store can be restored from."""
 
 
 def store_snapshot_token(conn: sqlite3.Connection) -> str:
@@ -419,11 +424,95 @@ def _record_alias_changes(
         )
 
 
-def backup_store(db_path: Path) -> Path:
+def _copy_database(src: sqlite3.Connection, dest: sqlite3.Connection) -> None:
+    """Copy all committed content of src over dest in one transaction."""
+
+    def fail_if_locked(status: int, _remaining: int, _total: int) -> None:
+        # Connection.backup() retries a locked database forever. SQLite has already
+        # waited for the connection's timeout by the time it reports one here.
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise sqlite3.OperationalError("database is locked")
+
+    src.backup(dest, progress=fail_if_locked)
+
+
+def _reserve_backup_path(db_path: Path) -> Path:
+    """Create an empty backup file, never reusing one made in the same second."""
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-    backup_path = db_path.with_suffix(f".db.bak.{ts}")
-    shutil.copy2(db_path, backup_path)
+    attempt = 0
+    while True:
+        suffix = f".db.bak.{ts}" + (f"-{attempt}" if attempt else "")
+        backup_path = db_path.with_suffix(suffix)
+        try:
+            backup_path.touch(exist_ok=False)
+        except FileExistsError:
+            attempt += 1
+        else:
+            return backup_path
+
+
+def backup_store(db_path: Path) -> Path:
+    """Write every committed row, including rows only in the -wal, to a standalone file."""
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Store not found: {db_path}")
+    # mode=rw never creates the store, should it vanish after the check above.
+    uri = f"{db_path.resolve().as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as src:
+        backup_path = _reserve_backup_path(db_path)
+        try:
+            shutil.copymode(db_path, backup_path)
+            with closing(sqlite3.connect(str(backup_path))) as dest:
+                _copy_database(src, dest)
+                # The copy inherits WAL mode, which would need -wal and -shm files to open.
+                dest.execute("PRAGMA journal_mode=DELETE")
+        except BaseException:
+            backup_path.unlink(missing_ok=True)
+            raise
     return backup_path
+
+
+# Present in every store version; later tables may be missing from an older backup.
+_REQUIRED_STORE_TABLES = frozenset({"entities", "relationships", "claims", "observations"})
+
+
+def _validate_backup(conn: sqlite3.Connection, backup_path: Path) -> None:
+    try:
+        problems = [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()]
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    except sqlite3.DatabaseError as exc:
+        raise InvalidBackupError(f"Not a readable SQLite database: {backup_path} ({exc})") from exc
+    if problems != ["ok"]:
+        raise InvalidBackupError(f"Integrity check failed for {backup_path}: {problems[0]}")
+    missing = _REQUIRED_STORE_TABLES - tables
+    if missing:
+        raise InvalidBackupError(
+            f"Not a Patina store: {backup_path} (missing tables: {', '.join(sorted(missing))})"
+        )
+
+
+def restore_store(db_path: Path, backup_path: Path) -> None:
+    """Return the store to the backup's contents, discarding every later change.
+
+    The backup is validated first, and a rejected one leaves the store unchanged.
+    The copy is a single SQLite transaction on the store rather than a file swap,
+    so an existing -wal is superseded instead of replayed, and a failure part-way
+    rolls back.
+    """
+    if not backup_path.is_file():
+        raise FileNotFoundError(f"Backup not found: {backup_path}")
+    if db_path.exists() and backup_path.samefile(db_path):
+        raise InvalidBackupError(f"Backup and store are the same file: {db_path}")
+    # The immutable open below ignores a -wal, so its commits would be lost silently.
+    backup_wal = backup_path.with_name(f"{backup_path.name}-wal")
+    if backup_wal.exists() and backup_wal.stat().st_size > 0:
+        raise InvalidBackupError(f"Backup is not standalone, it has a -wal file: {backup_wal}")
+
+    # immutable=1 keeps SQLite from writing to the backup or creating files beside it.
+    uri = f"{backup_path.resolve().as_uri()}?immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as src:
+        _validate_backup(src, backup_path)
+        with closing(sqlite3.connect(str(db_path))) as dest:
+            _copy_database(src, dest)
 
 
 def rewire_entity_references(
