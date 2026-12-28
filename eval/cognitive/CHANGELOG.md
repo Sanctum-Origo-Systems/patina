@@ -1,3 +1,8 @@
+## v0.46.1 (2026-12-28)
+- #753: Fix: keep fix-senders from retyping or merging people known by a full directory name ($0.00)
+- #752: Fix: let the changelog job handle a second release on the same day ($0.00)
+Total: 2 PRs, $0.00
+
 ## v0.46.0 (2026-12-28)
 - #745: Feat: add patina version, for the command and the MCP server ($1.21)
 - #748: Fix: don't show an ID fragment from a directory name as a person's name ($0.00)
