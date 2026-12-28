@@ -68,9 +68,9 @@ patina backfill-decisions          # backfill decisions from your past reactions
 patina version                     # version, install path and git commit (also: patina --version)
 patina status                      # database status
 patina entity list                 # list all entities
-patina entity merge <drop> <keep>  # merge entities, rewire references
+patina entity merge <keep> <drop>  # merge DROP into KEEP; refuses two different people (--dry-run, --unproven)
 patina entity dedup                # preview merges by hard identifiers, with match reasons (--confirm)
-patina entity prune                # prune non-person entities (protects senders)
+patina entity prune --non-person   # prune non-person entities; keeps senders and people known only by a DN (--confirm)
 patina entity prune-links          # remove Slack link markup entities
 patina entity cleanup              # remove claims/relationships pointing at deleted entities (--dry-run available)
 patina entity rekey-references     # strip credential params from reference URLs (--confirm)

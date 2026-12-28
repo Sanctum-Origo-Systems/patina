@@ -2545,7 +2545,10 @@ def test_cli_entity_merge(db_path):
 
     runner = CliRunner()
     home = db_path.parent
-    result = runner.invoke(app, ["entity", "merge", "e1aabbcc", "e2ddeeff", "--home", str(home)])
+    # The records share no identifier, so the merge has to be asked for (#756).
+    result = runner.invoke(
+        app, ["entity", "merge", "e1aabbcc", "e2ddeeff", "--unproven", "--home", str(home)]
+    )
     assert result.exit_code == 0
     assert "Merged" in result.output
     assert "alice.tran" in result.output
