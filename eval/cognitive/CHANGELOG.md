@@ -1,3 +1,7 @@
+## v0.46.0 (2026-12-28)
+- #745: Feat: add patina version, for the command and the MCP server ($1.21)
+Total: 1 PRs, $1.21
+
 ## v0.45.0 (2026-12-28)
 - #736: Feat: resolve full Exchange DNs regardless of case or cut-off name ($4.73)
 - #739: Fix: make backup_store WAL-safe and add restore_store ($0.00, external contribution)
