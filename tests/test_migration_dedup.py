@@ -976,6 +976,7 @@ def test_merge_rewires_surviving_entity_inherits_references(clean_merge):
 _DN_PREFIX = "/o=TestOrg/ou=Exchange/cn=Recipients"
 _DN_TANAKA = f"{_DN_PREFIX}/cn=abcdef01-2345-6789-abcd-ef0123456789-JTANAKA"
 _DN_MIYAKE = f"{_DN_PREFIX}/cn=12345678-2345-6789-abcd-ef0123456789-MMIYAKE"
+_DN_TANAKA_EMAIL = f"{_DN_PREFIX}/cn=jun.tanaka@example.com"
 
 
 def _setup_dn_sink_entities(conn, sink_aliases, persons):
@@ -1089,14 +1090,14 @@ def test_split_dn_sink_mixed_dn_channel_zero_backfill(db_path):
 
 
 def test_split_dn_sink_uniform_dn_channel_all_backfilled(db_path):
-    """Uniform-DN channel: all observations without sender_dn get backfilled."""
+    """Uniform-DN channel: on request, all observations without sender_dn get backfilled."""
     from patina.maintenance import split_dn_sink
 
     conn = connect(db_path)
     _setup_dn_sink_entities(
         conn,
         sink_aliases=[_DN_TANAKA],
-        persons=[("person-jt", "Jun Tanaka", ["JTANAKA"])],
+        persons=[("person-jt", "Jun Tanaka", ["JTANAKA", _DN_TANAKA])],
     )
     src, ch = "outlook_mcp_email", "email:conv-uniform"
     _insert_obs_meta(conn, "obs-u1", src, ch, "dn-sink", {"sender_dn": _DN_TANAKA}, 1.0)
@@ -1105,7 +1106,7 @@ def test_split_dn_sink_uniform_dn_channel_all_backfilled(db_path):
     _insert_obs_meta(conn, "obs-u4", src, ch, "dn-sink", {}, 4.0)
     conn.commit()
 
-    split_dn_sink(conn, "dn-sink", dry_run=False)
+    split_dn_sink(conn, "dn-sink", dry_run=False, include_guessed=True)
 
     for obs_id in ("obs-u3", "obs-u4"):
         meta = json.loads(
@@ -1275,11 +1276,11 @@ def test_split_dn_sink_records_removed_and_added_provenance(db_path):
     conn = connect(db_path)
     _setup_dn_sink_entities(
         conn,
-        sink_aliases=[_DN_TANAKA, "sinkhandle"],
-        persons=[("person-jt", "Jun Tanaka", ["JTANAKA"])],
+        sink_aliases=[_DN_TANAKA_EMAIL, "sinkhandle"],
+        persons=[("person-jt", "Jun Tanaka", ["jun.tanaka@example.com"])],
     )
     _insert_obs_meta(
-        conn, "obs-pv1", "outlook_mcp_email", "email:pv", "dn-sink", {"sender_dn": _DN_TANAKA}
+        conn, "obs-pv1", "outlook_mcp_email", "email:pv", "dn-sink", {"sender_dn": _DN_TANAKA_EMAIL}
     )
     conn.commit()
 
@@ -1287,11 +1288,11 @@ def test_split_dn_sink_records_removed_and_added_provenance(db_path):
 
     assert result["observations_routed"] == 1
     assert _entity_aliases(conn, "dn-sink") == ["sinkhandle"]
-    assert _entity_aliases(conn, "person-jt") == ["JTANAKA", _DN_TANAKA]
+    assert _entity_aliases(conn, "person-jt") == ["jun.tanaka@example.com", _DN_TANAKA_EMAIL]
     removed = _provenance_rows(conn, action="removed")
-    assert [(r["entity_id"], r["alias"]) for r in removed] == [("dn-sink", _DN_TANAKA)]
+    assert [(r["entity_id"], r["alias"]) for r in removed] == [("dn-sink", _DN_TANAKA_EMAIL)]
     added = _provenance_rows(conn, action="added")
-    assert [(r["entity_id"], r["alias"]) for r in added] == [("person-jt", _DN_TANAKA)]
+    assert [(r["entity_id"], r["alias"]) for r in added] == [("person-jt", _DN_TANAKA_EMAIL)]
     conn.close()
 
 
@@ -1304,7 +1305,7 @@ def test_split_dn_sink_dry_run_writes_no_provenance(db_path):
     _setup_dn_sink_entities(
         conn,
         sink_aliases=[_DN_TANAKA],
-        persons=[("person-jt", "Jun Tanaka", ["JTANAKA"])],
+        persons=[("person-jt", "Jun Tanaka", ["JTANAKA", _DN_TANAKA])],
     )
     _insert_obs_meta(
         conn, "obs-pv2", "outlook_mcp_email", "email:pv", "dn-sink", {"sender_dn": _DN_TANAKA}

@@ -1863,6 +1863,115 @@ def entity_repair_dn_names_cmd(
         typer.echo(f"{len(repairs)} repair(s) proposed — re-run with --confirm to apply")
 
 
+@entity_app.command("split")
+def entity_split_cmd(
+    entity: str = typer.Argument(..., help="ID of the record that mixes several people"),
+    confirm: bool = typer.Option(
+        False, "--confirm", help="Apply changes (preview only without this flag)"
+    ),
+    include_guessed: bool = typer.Option(
+        False,
+        "--include-guessed",
+        help="Also move messages whose sender is only guessed from their channel",
+    ),
+    home: Path | None = typer.Option(None, "--home", help="Custom home directory"),
+) -> None:
+    """Give the messages of a record that mixes several people to the people they belong to."""
+    import sqlite3
+
+    from patina.maintenance import is_mixed_record, split_dn_sink
+    from patina.store import connect_readonly
+
+    db_path = get_db_path(home)
+    if not db_path.exists():
+        typer.echo("Patina not initialized. Run 'patina init' first.", err=True)
+        raise typer.Exit(1)
+
+    try:
+        conn = connect(db_path) if confirm else connect_readonly(db_path)
+        try:
+            ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM entities WHERE substr(id, 1, ?) = ? ORDER BY id",
+                    (len(entity), entity),
+                )
+            ]
+            if entity in ids:
+                ids = [entity]
+            if len(ids) != 1:
+                reason = f"matches {len(ids)} entities" if ids else "matches no entity"
+                typer.echo(f"'{entity}' {reason}. Give the full ID.", err=True)
+                raise typer.Exit(1)
+            if not is_mixed_record(conn, ids[0]):
+                typer.echo(
+                    f"'{ids[0]}' holds one person's identifiers. There is nothing to split.",
+                    err=True,
+                )
+                raise typer.Exit(1)
+            result = split_dn_sink(
+                conn, ids[0], dry_run=not confirm, include_guessed=include_guessed
+            )
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error) as e:
+        typer.echo(f"Split failed, store unchanged: {e}", err=True)
+        raise typer.Exit(1)
+
+    proofs = {
+        "dn": "same full directory name",
+        "email": "same email address",
+        "slack_id": "same Slack ID",
+    }
+    if result.get("backup"):
+        typer.echo(f"Backup: {result['backup']}")
+    moved = result["routable_observations"]
+    typer.echo(f"{'Moved' if confirm else 'Would move'} {moved} message(s):")
+    for kind, label in proofs.items():
+        typer.echo(f"  {label}: {result['by_proof'][kind]}")
+    guessed = result["guessed_observations"]
+    if include_guessed:
+        typer.echo(f"  guessed from the channel: {guessed}")
+
+    staying = sum(result["unroutable_by_source"].values())
+    typer.echo(f"Not moved: {staying} message(s) without proof")
+    if guessed and not include_guessed:
+        typer.echo(f"  could be guessed from the channel (--include-guessed): {guessed}")
+
+    typer.echo(f"  of unknown senders: {result['unidentified_observations']}")
+
+    routes = result["routes"]
+    owned = [r for r in routes if r["target_id"]]
+    typer.echo(f"Directory names with a proven owner: {len(owned)} of {len(routes)}")
+    for r in owned:
+        typer.echo(f"  {r['dn']}")
+        typer.echo(
+            f"    owner: {r['target_name']} ({r['target_id']}, {proofs[r['proof']]}, "
+            f"{r['observations']} message(s))"
+        )
+
+    if result["kept_as_markers"]:
+        typer.echo(
+            f"Also kept on the record: {len(result['kept_as_markers'])} of these, "
+            "so that it still counts as several people"
+        )
+
+    if result["possibly_same"]:
+        typer.echo(
+            f"Possibly the same person, not moved: {len(result['possibly_same'])} name(s) "
+            "that others hold only in part:"
+        )
+        for item in result["possibly_same"]:
+            typer.echo(f"  {item['name']}")
+            for other in item["others"]:
+                typer.echo(f"    {other['id']} ({other['name']})")
+
+    if not result["changed"]:
+        typer.echo("Nothing to split.")
+    elif not confirm:
+        typer.echo("Re-run with --confirm to apply")
+
+
 @entity_app.command("list")
 def entity_list_cmd(
     entity_type: str = typer.Option(

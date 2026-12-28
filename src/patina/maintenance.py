@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import sqlite3
+from collections import Counter
 from collections.abc import Iterable
 from contextlib import closing
 from datetime import UTC, datetime
@@ -14,7 +15,6 @@ from pathlib import Path
 
 from patina.graph import _SLACK_ID_PAT as _SLACK_ID_RE
 from patina.graph import (
-    IDENTIFIER_PRECEDENCE,
     _dn_trailing_handle,
     _is_multi_identity,
     _pick_dn_holder,
@@ -2137,19 +2137,328 @@ def _proof_emails(tokens: Iterable[str]) -> set[str]:
     return found
 
 
-def _resolve_key_via_aliases(
-    key: str,
-    person_alias_lookup: dict[str, set[str]],
-    exclude_entity_id: str,
-) -> str | None:
-    """Resolve a non-DN routing key to a unique person entity via alias lookup."""
-    for variant in (key, f"slack:{key}"):
-        norm = _normalize_for_dedup(variant)
-        if norm and len(norm) > 2:
-            hits = person_alias_lookup.get(norm, set()) - {exclude_entity_id}
-            if len(hits) == 1:
-                return next(iter(hits))
-    return None
+_ALL_PROOFS = ("slack_id", "dn", "email")
+
+
+def _match_dns(
+    conn: sqlite3.Connection,
+    entities: dict[str, sqlite3.Row],
+    tokens: dict[str, list[str]],
+    dns: dict[str, str],
+) -> tuple[dict[str, tuple[str, str]], dict[str, set[str]]]:
+    """Find the proven owner of each DN in *dns* (key -> spelling) among *entities* (#755).
+
+    Each DN is matched by ``_match_known_people``, as if it were a person known
+    only by that DN. A match by email is also refused if the person's own messages
+    name another DN. Returns the owner and the kind of proof for each DN that has
+    one, and the refused or ambiguous matches.
+    """
+    people = {f"dn:{key}": key for key in dns}
+    rows = {
+        pid: {"id": pid, "name": dns[key], "aliases": "[]", "type": "person", "first_seen": ""}
+        for pid, key in people.items()
+    }
+    targets, unclear = _match_known_people(
+        {**entities, **rows},
+        {**tokens, **{pid: [dns[key]] for pid, key in people.items()}},
+        set(people),
+        people,
+    )
+    owners = {
+        people[pid]: (target, "dn" if people[pid] in dn_keys(tokens[target]) else "email")
+        for pid, target in targets.items()
+    }
+    refused = {people[pid]: others - set(people) for pid, others in unclear.items()}
+    for key, (owner, proof) in list(owners.items()):
+        if proof == "email" and _message_dns(conn, owner) - {key}:
+            del owners[key]
+            refused[key] = {owner}
+    return owners, refused
+
+
+def _message_dns(conn: sqlite3.Connection, entity_id: str) -> set[str]:
+    """Keys of the full DNs that the messages of an entity were sent from."""
+    rows = conn.execute(
+        "SELECT source, channel_id, text, metadata FROM observations WHERE sender_entity_id = ?",
+        (entity_id,),
+    )
+    return dn_keys(value for obs in rows for value in _sender_keys(obs).values())
+
+
+def _sender_keys(obs: sqlite3.Row) -> dict[str, str]:
+    """What an observation itself says about its sender, by metadata key."""
+    meta = json.loads(obs["metadata"] or "{}") or {}
+    fields = ["sender_dn"]
+    if obs["source"].startswith("slack"):
+        fields.append("sender_slack_id")
+    is_calendar = (obs["channel_id"] or "").startswith("calendar:")
+    if is_calendar:
+        fields.append("organizer_dn")
+    keys = {f: str(meta[f]).strip() for f in fields if meta.get(f)}
+    if is_calendar and "organizer_dn" not in keys:
+        m = _ORGANIZER_RE.search(obs["text"] or "")
+        if m and m.group(1).strip():
+            keys["organizer_dn"] = m.group(1).strip()
+    return {f: value for f, value in keys.items() if value}
+
+
+def _keys_lent_by_channel(
+    observations: list[sqlite3.Row], sender_keys: dict[str, dict[str, str]]
+) -> dict[tuple[str, str], str]:
+    """The one Slack ID or DN that all key-bearing messages of a channel share.
+
+    Lending it to a message without a key is a guess: someone else may have
+    written that message.
+    """
+    seen: dict[tuple[str, str], dict[str, str]] = {}
+    for obs in observations:
+        for field in ("sender_slack_id", "sender_dn"):
+            value = sender_keys[obs["id"]].get(field)
+            if value and obs["channel_id"]:
+                spellings = seen.setdefault((obs["channel_id"], field), {})
+                spellings.setdefault(value.casefold(), value)
+    return {where: next(iter(v.values())) for where, v in seen.items() if len(v) == 1}
+
+
+def _plan_split(conn: sqlite3.Connection, entity_id: str, *, include_guessed: bool) -> dict:
+    """Plan the split of a record that mixes several people. Writes nothing.
+
+    Returns the ``report`` shown to the user and the writes it stands for:
+    ``moves``, ``gains`` (DNs per owner), and the record's new name and aliases.
+    """
+    record = conn.execute("SELECT * FROM entities WHERE id = ?", (entity_id,)).fetchone()
+    if not record:
+        raise ValueError(f"Entity '{entity_id}' not found")
+    aliases = [a for a in json.loads(record["aliases"] or "[]") if a]
+
+    entities: dict[str, sqlite3.Row] = {}
+    tokens: dict[str, list[str]] = {}
+    owner_dns: set[str] = set()
+    for r in conn.execute("SELECT * FROM entities WHERE id != ?", (entity_id,)):
+        held = [r["name"], *(a for a in json.loads(r["aliases"] or "[]") if a)]
+        if not r["is_owner"]:
+            entities[r["id"]], tokens[r["id"]] = r, held
+        elif not _is_multi_identity(held[0], held[1:]):
+            owner_dns |= dn_keys(held)
+
+    observations = conn.execute(
+        "SELECT id, source, channel_id, text, metadata"
+        " FROM observations WHERE sender_entity_id = ? ORDER BY timestamp, id",
+        (entity_id,),
+    ).fetchall()
+    sender_keys = {obs["id"]: _sender_keys(obs) for obs in observations}
+
+    # Every full DN the record holds, then those only its messages name.
+    dns: dict[str, str] = {}
+    message_values = [v for keys in sender_keys.values() for v in keys.values()]
+    for token in [*aliases, record["name"], *message_values]:
+        key = dn_key(token)
+        if key and key not in owner_dns:
+            dns.setdefault(key, normalize_alias(token).strip())
+    dn_owners, unclear = _match_dns(conn, entities, tokens, dns)
+
+    slack_holders: dict[str, set[str]] = {}
+    email_holders: dict[str, set[str]] = {}
+    name_holders: dict[str, set[str]] = {}
+    single = {eid for eid, held in tokens.items() if not _is_multi_identity(held[0], held[1:])}
+    people = {eid for eid, r in entities.items() if r["type"] == "person"}
+    for eid in people:
+        for slack_id in _collect_slack_ids(tokens[eid]):
+            slack_holders.setdefault(slack_id, set()).add(eid)
+        for email in _proof_emails(tokens[eid]):
+            email_holders.setdefault(email, set()).add(eid)
+        name, *held = tokens[eid]
+        # A short name taken from a DN is a label, and an email has its own lookup.
+        for token in held if is_dn_label(name, held) else tokens[eid]:
+            if not _proof_emails([token]):
+                name_holders.setdefault(_graph_normalize(normalize_alias(token)), set()).add(eid)
+
+    def holders_of(token: str) -> set[str]:
+        """People who hold *token*, an email address or a name, as a whole."""
+        clean = normalize_alias(token).strip()
+        if _BARE_EMAIL_RE.match(clean):
+            return email_holders.get(clean.casefold(), set())
+        return name_holders.get(_graph_normalize(clean), set())
+
+    def sole_person(holders: set[str]) -> str | None:
+        return next(iter(holders)) if len(holders) == 1 and holders <= single else None
+
+    def proven_owner(field: str, value: str) -> tuple[str, str] | None:
+        if field == "sender_slack_id":
+            slack_id = normalize_alias(value).strip().upper()
+            owner, proof = sole_person(slack_holders.get(slack_id, set())), "slack_id"
+        elif (key := dn_key(value)) is not None:
+            return dn_owners.get(key)
+        elif field == "organizer_dn" and _BARE_EMAIL_RE.match(value):
+            owner, proof = sole_person(holders_of(value)), "email"
+        else:
+            return None
+        return (owner, proof) if owner else None
+
+    moves: list[dict] = []
+    by_proof = dict.fromkeys(_ALL_PROOFS, 0)
+    guessable = 0
+    left: list[sqlite3.Row] = []
+    lent = _keys_lent_by_channel(observations, sender_keys)
+    for obs in observations:
+        keys = sender_keys[obs["id"]]
+        found = [
+            match
+            for field in ("sender_slack_id", "sender_dn", "organizer_dn")
+            if field in keys and (match := proven_owner(field, keys[field]))
+        ]
+        # Proof that points at two people proves nothing.
+        if found and len({owner for owner, _ in found}) == 1:
+            owner, proof = found[0]
+            by_proof[proof] += 1
+            moves.append({"id": obs["id"], "target_id": owner, "metadata": keys})
+            continue
+        if not keys:
+            for field in ("sender_slack_id", "sender_dn"):
+                if field == "sender_slack_id" and not obs["source"].startswith("slack"):
+                    continue
+                value = lent.get((obs["channel_id"], field))
+                match = proven_owner(field, value) if value else None
+                if match:
+                    guessable += 1
+                    if include_guessed:
+                        moves.append(
+                            {"id": obs["id"], "target_id": match[0], "metadata": {field: value}}
+                        )
+                    break
+            else:
+                match = None
+            if match and include_guessed:
+                continue
+        left.append(obs)
+
+    moved_by_dn = Counter(dn_key(m["metadata"].get("sender_dn", "")) for m in moves)
+    alias_dns = dn_keys(aliases)
+    routes = []
+    for key, dn in dns.items():
+        if key not in alias_dns and key not in dn_owners:
+            continue
+        owner, proof = dn_owners.get(key, (None, None))
+        routes.append(
+            {
+                "dn": dn,
+                "handle": _dn_trailing_handle(dn),
+                "target_id": owner,
+                "target_name": entities[owner]["name"] if owner else None,
+                "proof": proof,
+                "observations": moved_by_dn[key],
+            }
+        )
+
+    # Weaker matches: a DN's short name, a refused match, an organizer's name.
+    candidates: dict[str, set[str]] = {}
+    for key, dn in dns.items():
+        if key not in dn_owners:
+            handle = _dn_trailing_handle(dn)
+            by_handle = holders_of(handle) if handle else set()
+            candidates[dn] = by_handle | unclear.get(key, set())
+    for obs in left:
+        organizer = sender_keys[obs["id"]].get("organizer_dn")
+        if organizer and dn_key(organizer) is None:
+            candidates[organizer] = holders_of(organizer)
+    possibly_same = [
+        {
+            "name": name,
+            "others": [{"id": eid, "name": entities[eid]["name"]} for eid in sorted(others)],
+        }
+        for name, others in candidates.items()
+        if others
+    ]
+
+    gains = {
+        owner: dns[key]
+        for key, (owner, _) in dn_owners.items()
+        if key not in dn_keys(tokens[owner])
+    }
+
+    def without(leaving: set[str]) -> tuple[str, list[str]]:
+        """The record's name and aliases once the *leaving* DNs are gone."""
+        name = record["name"]
+        remaining = [a for a in aliases if dn_key(a) not in leaving]
+        was_label = is_dn_label(name, aliases)
+        if dn_key(name) in leaving or (was_label and not is_dn_label(name, remaining)):
+            # The name came from a DN that leaves, so it must not name this record.
+            cut_off = (normalize_alias(a).strip() for a in remaining if _is_cut_off_dn(a))
+            name = next(cut_off, f"/O=SINK/{entity_id[:8]}")
+        return name, remaining
+
+    def unidentified(name: str, remaining: list[str]) -> int:
+        """Messages left behind that no Slack ID or DN of the record accounts for."""
+        slack_ids, held_dns = _collect_slack_ids([name, *remaining]), dn_keys([name, *remaining])
+        return sum(
+            not (
+                {dn_key(v) for v in sender_keys[obs["id"]].values()} & held_dns
+                or sender_keys[obs["id"]].get("sender_slack_id", "").upper() in slack_ids
+            )
+            for obs in left
+        )
+
+    name, remaining = without(set(dn_owners))
+    markers: list[str] = []
+    if (
+        left
+        and _is_multi_identity(record["name"], aliases)
+        and not _is_multi_identity(name, remaining)
+    ):
+        ids_left = len(_collect_slack_ids([name, *remaining])) + len(dn_keys([name, *remaining]))
+        if ids_left > 1 or (ids_left == 1 and unidentified(name, remaining)):
+            # That person's next mail would claim every message left here. So one or two
+            # DNs that have an owner stay too, and the record still counts as several
+            # people. Their owners win them at ingest (_pick_dn_holder).
+            for key in dict.fromkeys(k for k in map(dn_key, aliases) if k in dn_owners):
+                markers.append(key)
+                name, remaining = without(set(dn_owners) - set(markers))
+                if _is_multi_identity(name, remaining):
+                    break
+
+    changed = bool(moves or gains or name != record["name"] or remaining != aliases)
+    if changed and not _is_multi_identity(name, remaining):
+        # The guards for mixed records no longer apply here, so a handle, email or
+        # name that one other person holds must not make the record compete for it.
+        remaining = [
+            a
+            for a in remaining
+            if _is_cut_off_dn(a)
+            or identifier_type(normalize_alias(a).strip()) in ("slack_id", "dn")
+            or not sole_person(holders_of(a))
+        ]
+
+    unroutable = Counter(obs["source"] for obs in left)
+
+    report = {
+        "entity_id": entity_id,
+        "entity_name": record["name"],
+        "routes": routes,
+        "routable_observations": len(moves),
+        "by_proof": by_proof,
+        "guessed_observations": guessable,
+        "unroutable_by_source": dict(unroutable),
+        "possibly_same": possibly_same,
+        "kept_as_markers": [dns[key] for key in markers],
+        "unidentified_observations": unidentified(name, remaining),
+        "changed": changed,
+    }
+    return {
+        "report": report,
+        "moves": moves,
+        "gains": gains,
+        "aliases": aliases,
+        "new_aliases": remaining,
+        "new_name": name,
+    }
+
+
+def is_mixed_record(conn: sqlite3.Connection, entity_id: str) -> bool:
+    """True for a record of several people, or one left with only a cut-off DN as its name."""
+    row = conn.execute("SELECT name, aliases FROM entities WHERE id = ?", (entity_id,)).fetchone()
+    return _is_multi_identity(row["name"], json.loads(row["aliases"] or "[]")) or _is_cut_off_dn(
+        row["name"]
+    )
 
 
 def split_dn_sink(
@@ -2157,244 +2466,93 @@ def split_dn_sink(
     entity_id: str,
     *,
     dry_run: bool = True,
+    include_guessed: bool = False,
 ) -> dict:
-    """Split a DN-sink entity by routing its full-DN aliases to matched persons.
+    """Give the messages of a record that mixes several people to the people they belong to.
 
-    For each full-DN alias (one containing a trailing handle or SMTP address):
-    - If the handle/SMTP matches a person entity, route the alias there
-    - Otherwise, create a per-DN reference entity
+    A message moves only on proof (#755): its Slack ID, its sender's full DN, or a
+    calendar organizer's whole email address, when exactly one person owns it. A
+    DN belongs to the person who holds the same DN, or to the only person with the
+    email address at its end; a match that would put two DNs or two Slack IDs on
+    one person is refused. Such a DN moves to its owner. Everything else stays,
+    and weaker matches are listed in ``possibly_same``.
 
-    Routes observations using source-specific keys:
-    - Email: ``metadata.sender_dn`` (backfilled from channel peers when missing)
-    - Slack: ``metadata.sender_slack_id`` (backfilled from channel peers when missing)
-    - Calendar (``channel_id`` starts with ``calendar:``): ``metadata.organizer_dn``
-      (backfilled from observation text when missing)
+    ``guessed_observations`` counts messages that say nothing about their sender,
+    but share a channel in which all others come from one proven person. They move
+    only with *include_guessed*.
 
-    In commit mode, routes observations to the correct person, backfills
-    missing metadata keys, then re-derives claims for entities that received
-    routed observations.
+    A message takes along its metadata, decisions and queued actions. Claims,
+    relationships and style data stay: the receiving person's messages are marked
+    unprocessed, so the next extraction derives theirs again.
+
+    A dry run only returns the plan. A real run makes the plan, the backup and
+    all changes in one transaction, and makes no backup if nothing changes.
     """
-    entity = conn.execute("SELECT * FROM entities WHERE id = ?", (entity_id,)).fetchone()
-    if not entity:
-        raise ValueError(f"Entity '{entity_id}' not found")
-
-    aliases = json.loads(entity["aliases"] or "[]")
-
-    all_entities = conn.execute(
-        "SELECT id, name, aliases, type FROM entities WHERE is_owner = 0"
-    ).fetchall()
-
-    person_alias_lookup: dict[str, set[str]] = {}
-    for ent in all_entities:
-        if ent["id"] == entity_id or ent["type"] != "person":
-            continue
-        for alias in json.loads(ent["aliases"] or "[]"):
-            anorm = _normalize_for_dedup(alias)
-            if anorm and len(anorm) > 2:
-                person_alias_lookup.setdefault(anorm, set()).add(ent["id"])
-
-    routes: list[dict] = []
-    for alias in aliases:
-        if not _LEGACY_DN_RE.match(alias):
-            continue
-        handle = _dn_trailing_handle(alias)
-        smtp = _dn_trailing_smtp(alias)
-        if not handle and not smtp:
-            continue
-
-        target_id: str | None = None
-        target_name: str | None = None
-
-        for kind in IDENTIFIER_PRECEDENCE:
-            if target_id:
-                break
-            if kind == "email" and smtp:
-                tid = resolve_entity_id(conn, smtp)
-                if tid and tid != entity_id:
-                    target_id = tid
-            elif kind == "handle" and handle:
-                hits = person_alias_lookup.get(_normalize_for_dedup(handle), set())
-                if len(hits) == 1:
-                    target_id = next(iter(hits))
-
-        if target_id:
-            for ent in all_entities:
-                if ent["id"] == target_id:
-                    target_name = ent["name"]
-                    break
-
-        routes.append(
-            {
-                "dn": alias,
-                "handle": handle,
-                "target_id": target_id,
-                "target_name": target_name,
-            }
-        )
-
-    observations = conn.execute(
-        "SELECT id, source, channel_id, text, metadata"
-        " FROM observations WHERE sender_entity_id = ?",
-        (entity_id,),
-    ).fetchall()
-
-    dn_to_target = {r["dn"]: r["target_id"] for r in routes if r["target_id"]}
-
-    # Backfill: collect routing keys by channel; only use channels where
-    # every key-bearing peer shares the same value
-    channel_dns: dict[str, set[str]] = {}
-    channel_slack_ids: dict[str, set[str]] = {}
-    for obs in observations:
-        meta = json.loads(obs["metadata"] or "{}")
-        dn = meta.get("sender_dn", "")
-        if dn and obs["channel_id"]:
-            channel_dns.setdefault(obs["channel_id"], set()).add(dn)
-        slack_id = meta.get("sender_slack_id", "")
-        if slack_id and obs["channel_id"]:
-            channel_slack_ids.setdefault(obs["channel_id"], set()).add(slack_id)
-    channel_dn_map: dict[str, str] = {
-        ch: next(iter(dns)) for ch, dns in channel_dns.items() if len(dns) == 1
-    }
-    channel_slack_id_map: dict[str, str] = {
-        ch: next(iter(ids)) for ch, ids in channel_slack_ids.items() if len(ids) == 1
-    }
-
-    # Resolve routing target for each observation using source-specific keys,
-    # tried in IDENTIFIER_PRECEDENCE order
-    obs_routing: list[tuple] = []
-    unroutable_by_source: dict[str, int] = {}
-
-    for obs in observations:
-        meta = json.loads(obs["metadata"] or "{}")
-        source = obs["source"]
-        channel_id = obs["channel_id"] or ""
-        target_id = None
-        backfills: dict[str, str] = {}
-
-        for kind in IDENTIFIER_PRECEDENCE:
-            if target_id:
-                break
-            if kind == "slack_id" and source.startswith("slack"):
-                # sender_slack_id (direct or backfilled from channel peers)
-                slack_id = meta.get("sender_slack_id", "")
-                if not slack_id and channel_id in channel_slack_id_map:
-                    slack_id = channel_slack_id_map[channel_id]
-                    backfills["sender_slack_id"] = slack_id
-                if slack_id:
-                    target_id = _resolve_key_via_aliases(slack_id, person_alias_lookup, entity_id)
-            elif kind == "dn":
-                # sender_dn (direct or backfilled from channel peers)
-                sender_dn = meta.get("sender_dn", "")
-                if not sender_dn and channel_id in channel_dn_map:
-                    sender_dn = channel_dn_map[channel_id]
-                    backfills["sender_dn"] = sender_dn
-                if sender_dn and sender_dn in dn_to_target:
-                    target_id = dn_to_target[sender_dn]
-
-        # Calendar: organizer (direct or backfilled from observation text) is a
-        # display-name key, the weakest identifier, so it is tried last
-        if not target_id and channel_id.startswith("calendar:"):
-            org = meta.get("organizer_dn", "")
-            if not org:
-                m = _ORGANIZER_RE.search(obs["text"] or "")
-                if m:
-                    org = m.group(1).strip()
-                    backfills["organizer_dn"] = org
-            if org:
-                target_id = _resolve_key_via_aliases(org, person_alias_lookup, entity_id)
-
-        obs_routing.append((obs, target_id, backfills))
-        if not target_id:
-            unroutable_by_source[source] = unroutable_by_source.get(source, 0) + 1
-
-    routable_count = sum(1 for _, t, _ in obs_routing if t)
-
-    result: dict = {
-        "entity_id": entity_id,
-        "entity_name": entity["name"],
-        "routes": routes,
-        "routable_observations": routable_count,
-        "unroutable_by_source": unroutable_by_source,
-    }
-
     if dry_run:
-        return result
+        return _plan_split(conn, entity_id, include_guessed=include_guessed)["report"]
 
-    if routable_count == 0:
-        result["observations_routed"] = 0
-        return result
+    backup_path = None
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        plan = _plan_split(conn, entity_id, include_guessed=include_guessed)
+        report = plan["report"]
+        if report["changed"]:
+            db_path = _store_file_path(conn)
+            if db_path is not None:
+                backup_path = str(backup_store(db_path))
+            _apply_split(conn, entity_id, plan)
+    return {
+        **report,
+        "backup": backup_path,
+        "observations_routed": len(plan["moves"]),
+        "rederived_entities": sorted({m["target_id"] for m in plan["moves"]}),
+    }
 
-    affected_entity_ids: set[str] = set()
-    created_references: list[dict] = []
-    routed_dn_set = {r["dn"] for r in routes}
-    remaining_aliases = [a for a in aliases if a not in routed_dn_set]
 
-    for route in routes:
-        dn = route["dn"]
-        if route["target_id"]:
-            target = conn.execute(
-                "SELECT aliases FROM entities WHERE id = ?",
-                (route["target_id"],),
-            ).fetchone()
-            target_aliases = json.loads(target["aliases"] or "[]")
-            if dn not in target_aliases:
-                target_aliases.append(dn)
-                _record_alias_changes(conn, route["target_id"], added=[dn])
-            conn.execute(
-                "UPDATE entities SET aliases = ? WHERE id = ?",
-                (json.dumps(target_aliases), route["target_id"]),
-            )
-            affected_entity_ids.add(route["target_id"])
-        else:
-            ref_id = hashlib.sha256(dn.encode()).hexdigest()[:16]
-            now = entity["first_seen"] or datetime.now(UTC).isoformat()
-            conn.execute(
-                "INSERT OR IGNORE INTO entities"
-                " (id, type, name, aliases, metadata,"
-                "  first_seen, last_seen, decay_rate, is_owner)"
-                " VALUES (?, 'reference', ?, '[]', '{}', ?, ?, 0.02, 0)",
-                (ref_id, dn, now, now),
-            )
-            created_references.append({"id": ref_id, "name": dn})
-
-    routed_obs = 0
-    for obs, target_id, backfills in obs_routing:
-        if target_id:
-            conn.execute(
-                "UPDATE observations SET sender_entity_id = ? WHERE id = ?",
-                (target_id, obs["id"]),
-            )
-            affected_entity_ids.add(target_id)
-            if backfills:
-                meta = json.loads(obs["metadata"] or "{}")
-                meta.update(backfills)
-                conn.execute(
-                    "UPDATE observations SET metadata = ? WHERE id = ?",
-                    (json.dumps(meta), obs["id"]),
-                )
-            routed_obs += 1
+def _apply_split(conn: sqlite3.Connection, entity_id: str, plan: dict) -> None:
+    """Write a split plan. Does not commit; the caller owns the transaction."""
+    for owner, dn in plan["gains"].items():
+        row = conn.execute("SELECT name, aliases FROM entities WHERE id = ?", (owner,)).fetchone()
+        held = json.loads(row["aliases"] or "[]")
+        gained = [a for a in pin_genuine_name(row["name"], held, [dn]) if a not in held]
+        conn.execute(
+            "UPDATE entities SET aliases = ? WHERE id = ?", (json.dumps(held + gained), owner)
+        )
+        _record_alias_changes(conn, owner, added=gained)
 
     conn.execute(
-        "UPDATE entities SET aliases = ? WHERE id = ?",
-        (json.dumps(remaining_aliases), entity_id),
+        "UPDATE entities SET name = ?, aliases = ? WHERE id = ?",
+        (plan["new_name"], json.dumps(plan["new_aliases"]), entity_id),
     )
     _record_alias_changes(
-        conn, entity_id, removed=[a for a in aliases if a not in remaining_aliases]
+        conn, entity_id, removed=[a for a in plan["aliases"] if a not in plan["new_aliases"]]
     )
 
-    for eid in affected_entity_ids:
+    for move in plan["moves"]:
+        row = conn.execute(
+            "SELECT metadata FROM observations WHERE id = ?", (move["id"],)
+        ).fetchone()
+        # Keep what the text or the channel said about the sender, next to the stored keys.
+        meta = json.loads(row["metadata"] or "{}") or {}
+        added = {k: v for k, v in move["metadata"].items() if not meta.get(k)}
         conn.execute(
-            "UPDATE observations SET processed = 0 WHERE sender_entity_id = ?",
-            (eid,),
+            "UPDATE observations SET sender_entity_id = ?, metadata = ? WHERE id = ?",
+            (
+                move["target_id"],
+                json.dumps({**meta, **added}) if added else row["metadata"],
+                move["id"],
+            ),
+        )
+        conn.execute(
+            "UPDATE action_queue SET target_entity_id = ?"
+            " WHERE target_observation_id = ? AND target_entity_id = ?",
+            (move["target_id"], move["id"], entity_id),
         )
 
-    conn.commit()
-
-    result["created_references"] = created_references
-    result["observations_routed"] = routed_obs
-    result["rederived_entities"] = sorted(affected_entity_ids)
-
-    return result
+    for target_id in {m["target_id"] for m in plan["moves"]}:
+        conn.execute(
+            "UPDATE observations SET processed = 0 WHERE sender_entity_id = ?", (target_id,)
+        )
 
 
 def reprocess_observations(

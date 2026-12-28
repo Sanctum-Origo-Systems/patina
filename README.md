@@ -80,6 +80,7 @@ patina entity fix-senders          # merge or retype junk senders: cut-off DNs, 
 patina entity clean-slack-aliases  # drop slack: aliases that are not valid Slack IDs (--confirm)
 patina entity repair-multi-identity  # repair multi-identity sinks holding a member's name or handle (--confirm)
 patina entity repair-sink-handles  # strip member handles left on multi-identity sinks (--confirm)
+patina entity split <id>           # give a mixed record's messages to the people they belong to, on proof only (--confirm)
 patina entity repair-dn-names      # repair names and aliases that are cut-off Exchange DNs or ID fragments (--confirm)
 patina entity repair-dn-names --restore <backup-path>  # undo: return the whole store to that backup
 patina cleanup-meeting-obs         # remove uncited Outlook meeting-message observations, read-only preview (--json, --confirm, --accept-unknown-provenance)

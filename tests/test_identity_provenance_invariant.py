@@ -188,6 +188,14 @@ def test_split_dn_sink_holds_invariant(tmp_path, monkeypatch):
     store = _build_store(tmp_path, monkeypatch, sink_aliases=SINK_ALIASES)
     conn = store.conn
     try:
+        # Dana is known to hold the DN's email address, so one DN has a proven owner.
+        dn_dana_email = f"{TRUNC_DN}/CN=RECIPIENTS/CN=dana.brook@example.com"
+        sink_aliases = [*_aliases(conn, SINK_ID), dn_dana_email]
+        conn.execute(
+            "UPDATE entities SET aliases = ? WHERE id = ?", (json.dumps(sink_aliases), SINK_ID)
+        )
+        record_alias_provenance(conn, SINK_ID, dn_dana_email, adapter="outlook", action="added")
+        conn.commit()
         dedup_entities(conn, dry_run=False, snapshot_token=store_snapshot_token(conn))
         report = split_dn_sink(conn, SINK_ID, dry_run=False)
         assert any(r["target_id"] for r in report["routes"]), "fixture must route a DN to a person"
@@ -197,10 +205,10 @@ def test_split_dn_sink_holds_invariant(tmp_path, monkeypatch):
         net = _net_state(conn)
         for route in report["routes"]:
             dn = route["dn"]
-            assert dn not in sink_aliases
-            assert _actions(conn, SINK_ID, dn)[-1] == "removed"
-            # Unmatched DNs become the name of a new reference entity, not an alias
+            # A DN without an owner stays on the sink (#755)
+            assert (dn in sink_aliases) == (route["target_id"] is None)
             if route["target_id"]:
+                assert _actions(conn, SINK_ID, dn)[-1] == "removed"
                 assert dn in _aliases(conn, route["target_id"])
                 assert net.get((route["target_id"], dn)) == "added", (route["target_id"], dn)
     finally:
