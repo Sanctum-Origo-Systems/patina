@@ -166,6 +166,25 @@ an Exchange DN or a bare email. Without `--confirm` it only shows its plan.
 - **Anything else**, such as a bare email or a cut-off DN with no full DN, is
   merged into the person it resolves to, or retyped as `reference`.
 
+## Merging two records by hand
+
+`patina entity merge <keep> <drop>` first checks who the two records are
+(`check_merge` in `maintenance.py`). `--dry-run` shows the result without
+changing anything.
+
+- **Refused:** together the records hold more than one full DN (ignoring letter
+  case) or more than one Slack ID. This includes a record that already mixes
+  several people. Nothing is changed, no backup is made, and no option
+  overrides this.
+- **Shared:** the kinds of identifier both records hold are printed: the same
+  full DN, email address or Slack ID.
+- **No shared identifier:** nothing proves that both are the same person. The
+  merge then runs only with `--unproven`. A shared name, handle or DN short
+  name is not proof.
+
+`merge_entities` itself checks nothing. Ingest and the repairs apply their own
+rules before they call it.
+
 ## Consumers
 
 - **`resolve_entity_id`** (`graph.py`) resolves Slack IDs first (phase 2), then

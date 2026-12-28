@@ -599,6 +599,39 @@ def rewire_entity_references(
     return counts
 
 
+def check_merge(conn: sqlite3.Connection, keep_id: str, drop_id: str) -> dict:
+    """Say whether two records may be one person, and what proves it (#756). Writes nothing.
+
+    ``refused`` is the reason why they must not be merged, or None: together
+    they hold several full DNs or several Slack IDs. ``shared`` names the kinds
+    of identifier both hold. If it is empty, nothing proves that they are the
+    same person, and a person has to decide.
+    """
+    tokens = {}
+    for eid in (keep_id, drop_id):
+        row = conn.execute("SELECT name, aliases FROM entities WHERE id = ?", (eid,)).fetchone()
+        if not row:
+            raise ValueError(f"Entity '{eid}' not found")
+        tokens[eid] = [row["name"], *(a for a in json.loads(row["aliases"] or "[]") if a)]
+    if keep_id == drop_id:
+        return {"refused": f"{keep_id} can't be merged into itself", "shared": []}
+
+    for eid in (keep_id, drop_id):
+        if _is_multi_identity("", tokens[eid]):
+            return {"refused": f"{eid} already mixes several people", "shared": []}
+    keep, drop = tokens[keep_id], tokens[drop_id]
+    if _is_multi_identity("", keep + drop):
+        kind = "full directory names" if len(dn_keys(keep + drop)) > 1 else "Slack IDs"
+        return {"refused": f"the records hold different {kind}", "shared": []}
+
+    proofs = {
+        "full directory name": dn_keys(keep) & dn_keys(drop),
+        "email address": _proof_emails(keep) & _proof_emails(drop),
+        "Slack ID": _collect_slack_ids(keep) & _collect_slack_ids(drop),
+    }
+    return {"refused": None, "shared": [kind for kind, same in proofs.items() if same]}
+
+
 def merge_entities(
     conn: sqlite3.Connection,
     keep_id: str,
