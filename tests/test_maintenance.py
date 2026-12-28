@@ -2126,8 +2126,8 @@ def test_fix_junk_senders_email_merges_via_dedup_norm(db_conn):
 
 
 def test_fix_junk_senders_unmatched_retyped(db_conn):
-    """Unmatched DN entity is retyped to reference and keeps its observations."""
-    dn = "/O=EXCHANGELABS/OU=GROUP/CN=unknown_user"
+    """Unmatched entity named by a cut-off DN is retyped and keeps its observations."""
+    dn = "/O=EXCHANGELABS/OU=GROUP"
     _insert_entity_raw(db_conn, "e_dn", dn)
     insert_observation(db_conn, _obs("o1", "e_dn"))
 
@@ -2279,7 +2279,7 @@ def test_cli_entity_fix_senders_retype(db_path):
     from patina.store import connect
 
     conn = connect(db_path)
-    dn = "/O=EXCHANGELABS/OU=GROUP/CN=orphan"
+    dn = "/O=EXCHANGELABS/OU=GROUP"
     _insert_entity_raw(conn, "e_dn", dn)
     insert_observation(conn, _obs("o1", "e_dn"))
     conn.close()
@@ -3430,43 +3430,47 @@ def _add_dn_sender(conn, handle):
     conn.commit()
 
 
-def test_dn_handle_merges_into_alias_holder(db_conn):
+def _others(result):
+    """Who the DN sender may be, from the review list."""
+    return [o["id"] for p in result["possibly_same"] for o in p["others"]]
+
+
+def test_dn_handle_only_suggests_alias_holder(db_conn):
+    """A short name alone never merges two people (#751)."""
     _add_person(db_conn, "p-dana", "Dana Brook", ["dbrook"])
     _add_dn_sender(db_conn, "DBROOK")
     result = fix_junk_senders(db_conn, dry_run=True)
-    assert [m["target_id"] for m in result["merged"]] == ["p-dana"]
+    assert result["merged"] == []
     assert result["retyped"] == []
+    assert _others(result) == ["p-dana"]
 
 
-def test_dn_handle_match_is_case_insensitive(db_conn):
+def test_dn_handle_suggestion_is_case_insensitive(db_conn):
     _add_person(db_conn, "p-dana", "Dana Brook", ["dbrook"])
     _add_dn_sender(db_conn, "DbRoOk")
     result = fix_junk_senders(db_conn, dry_run=True)
-    assert [m["target_id"] for m in result["merged"]] == ["p-dana"]
+    assert result["merged"] == []
+    assert _others(result) == ["p-dana"]
 
 
-def test_dn_hex_tail_still_retypes(db_conn):
+@pytest.mark.parametrize("handle", ["A1B2C3D4", "ZZTOP"])
+def test_unmatched_dn_sender_stays_a_person(db_conn, handle):
     _add_person(db_conn, "p-dana", "Dana Brook", ["dbrook"])
-    _add_dn_sender(db_conn, "A1B2C3D4")
+    _add_dn_sender(db_conn, handle)
     result = fix_junk_senders(db_conn, dry_run=True)
     assert result["merged"] == []
-    assert [r["id"] for r in result["retyped"]] == ["dn-1"]
+    assert result["retyped"] == []
+    assert result["possibly_same"] == []
 
 
-def test_dn_handle_without_alias_retypes(db_conn):
-    _add_dn_sender(db_conn, "ZZTOP")
-    result = fix_junk_senders(db_conn, dry_run=True)
-    assert result["merged"] == []
-    assert [r["id"] for r in result["retyped"]] == ["dn-1"]
-
-
-def test_dn_handle_with_ambiguous_alias_retypes(db_conn):
+def test_dn_handle_with_ambiguous_alias_suggests_both(db_conn):
     _add_person(db_conn, "p-a", "Dana Brook", ["dbrook"])
     _add_person(db_conn, "p-b", "Dale Brook", ["dbrook"])
     _add_dn_sender(db_conn, "DBROOK")
     result = fix_junk_senders(db_conn, dry_run=True)
     assert result["merged"] == []
-    assert [r["id"] for r in result["retyped"]] == ["dn-1"]
+    assert result["retyped"] == []
+    assert _others(result) == ["p-a", "p-b"]
 
 
 # ── clean_bogus_slack_aliases ──────────────────────────────────
