@@ -19,8 +19,7 @@
       "Bash(git push*)",
       "Bash(git reset*)",
       "Bash(rm -rf*)",
-      "Bash(gh pr merge*)",
-      "Bash(gh *)"
+      "Bash(gh pr merge*)"
     ]
   }
 }
