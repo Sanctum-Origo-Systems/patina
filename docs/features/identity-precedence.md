@@ -66,6 +66,11 @@ on its own:
 - When nobody holds an incoming DN, no weaker match (email, handle or name)
   joins the sender to an entity that holds a different DN. Only a shared Slack
   ID does.
+- `find_dedup_candidates` never groups entities with different full DNs, also
+  not through a third entity. A name, handle, email or Slack ID that such
+  entities share groups nobody. They are listed under `needs_review` as
+  "different full DNs", with any entity without a DN that shares the token. An
+  entity that holds several full DNs is never merged ("multiple full DNs").
 - If several entities already hold the same DN (a split record), ingest always
   picks one of them and never adds another: a single person before a sink, then
   the best display name, then the oldest.
@@ -168,6 +173,25 @@ an Exchange DN or a bare email. Without `--confirm` it only shows its plan.
   alone, never merged or retyped.
 - **Anything else**, such as a bare email or a cut-off DN with no full DN, is
   merged into the person it resolves to, or retyped as `reference`.
+
+## Merging two records by hand
+
+`patina entity merge <keep> <drop>` first checks who the two records are
+(`check_merge` in `maintenance.py`). `--dry-run` shows the result without
+changing anything.
+
+- **Refused:** together the records hold more than one full DN (ignoring letter
+  case) or more than one Slack ID. This includes a record that already mixes
+  several people. Nothing is changed, no backup is made, and no option
+  overrides this.
+- **Shared:** the kinds of identifier both records hold are printed: the same
+  full DN, email address or Slack ID.
+- **No shared identifier:** nothing proves that both are the same person. The
+  merge then runs only with `--unproven`. A shared name, handle or DN short
+  name is not proof.
+
+`merge_entities` itself checks nothing. Ingest and the repairs apply their own
+rules before they call it.
 
 ## Consumers
 
