@@ -1421,6 +1421,11 @@ def entity_prune_cmd(
 
         result = prune_non_person_entities(conn, dry_run=not confirm, snapshot_token=token)
 
+        if result["kept"]:
+            typer.echo(
+                f"Kept {len(result['kept'])} person(s) known only by an Exchange directory name."
+            )
+
         if result["pruned"] == 0:
             typer.echo("No non-person entities found.")
             return

@@ -1589,15 +1589,34 @@ def dedup_entities(
     return result
 
 
+def _is_known_by_dn_only(name: str, aliases: list[str]) -> bool:
+    """True when *name* comes from a DN and the entity holds a full one.
+
+    That is the full DN itself, a short name taken from a DN in *aliases*, or a
+    cut-off DN next to a full one.
+    """
+    if dn_key(name) is not None or is_dn_label(name, aliases):
+        return True
+    return _is_cut_off_dn(name) and bool(dn_keys(aliases))
+
+
 def prune_non_person_entities(
     conn: sqlite3.Connection,
     *,
     dry_run: bool = False,
     snapshot_token: str | None = None,
 ) -> dict:
+    """Delete entities that never sent anything and don't look like a person.
+
+    A person whose name only comes from a full DN they hold is kept: such a name
+    says nothing about who it is (#758). They are listed under ``kept`` when the
+    name check alone would have pruned them.
+    """
     if not dry_run:
         _check_snapshot_token(conn, snapshot_token)
-    rows = conn.execute("SELECT id, name, type FROM entities WHERE is_owner = 0").fetchall()
+    rows = conn.execute(
+        "SELECT id, name, type, aliases FROM entities WHERE is_owner = 0"
+    ).fetchall()
 
     sender_ids = {
         r["sender_entity_id"]
@@ -1607,13 +1626,18 @@ def prune_non_person_entities(
     }
 
     to_prune = []
+    kept = []
     for r in rows:
         if r["id"] in sender_ids:
             continue
-        if is_non_person(r["name"]):
-            to_prune.append({"id": r["id"], "name": r["name"]})
-        elif r["type"] == "person" and not is_plausible_person_name(r["name"]):
-            to_prune.append({"id": r["id"], "name": r["name"]})
+        is_person = r["type"] == "person"
+        if not is_non_person(r["name"]) and (not is_person or is_plausible_person_name(r["name"])):
+            continue
+        ent = {"id": r["id"], "name": r["name"]}
+        if is_person and _is_known_by_dn_only(r["name"], json.loads(r["aliases"] or "[]")):
+            kept.append(ent)
+        else:
+            to_prune.append(ent)
 
     if dry_run and to_prune:
         eids = [ent["id"] for ent in to_prune]
@@ -1629,6 +1653,7 @@ def prune_non_person_entities(
         return {
             "pruned": len(to_prune),
             "entities": to_prune,
+            "kept": kept,
             "claims_removed": claims_count,
             "relationships_removed": rels_count,
         }
@@ -1636,6 +1661,7 @@ def prune_non_person_entities(
     result = {
         "pruned": len(to_prune),
         "entities": to_prune,
+        "kept": kept,
     }
 
     if not to_prune:
