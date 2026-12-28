@@ -17,8 +17,10 @@ from patina.graph import (
     IDENTIFIER_PRECEDENCE,
     _dn_trailing_handle,
     _is_multi_identity,
+    _pick_dn_holder,
     dn_display_label,
     dn_key,
+    dn_keys,
     identifier_type,
     is_dn_label,
     is_id_fragment,
@@ -1850,145 +1852,230 @@ def fix_junk_senders(
 ) -> dict:
     """Merge or retype junk sender entities (legacy DNs and raw emails).
 
-    Finds person entities that are active senders but named by a legacy
-    Exchange DN or a bare email address.  For each, tries to resolve the
-    entity's SMTP address or aliases to an existing proper person entity
-    and merges into it.  Unmatched entities are retyped as ``reference``
-    so they no longer pollute the person list.  Observations are never
-    deleted.
+    See ``_plan_junk_sender_fixes`` for the rules. The whole plan is made
+    before the first change, so a preview and a real run agree. Observations
+    are never deleted.
     """
-    rows = conn.execute(
-        "SELECT e.id, e.name, e.aliases FROM entities e "
-        "WHERE e.is_owner = 0 AND e.type = 'person' "
-        "AND e.id IN ("
-        "  SELECT DISTINCT sender_entity_id FROM observations "
-        "  WHERE sender_entity_id IS NOT NULL"
-        ")"
-    ).fetchall()
+    plan = _plan_junk_sender_fixes(conn)
+    if dry_run:
+        return plan
+    for m in plan["merged"]:
+        merge_entities(conn, m["target_id"], m["junk_id"])
+    for r in plan["retyped"]:
+        conn.execute("UPDATE entities SET type = 'reference' WHERE id = ?", (r["id"],))
+    conn.commit()
+    return plan
 
-    junk_ids: set[str] = set()
-    junk: list[sqlite3.Row] = []
-    for r in rows:
-        if _is_junk_sender_name(r["name"]):
-            junk.append(r)
-            junk_ids.add(r["id"])
 
-    if not junk:
-        return {"merged": [], "retyped": []}
+def _plan_junk_sender_fixes(conn: sqlite3.Connection) -> dict:
+    """Plan the cleanup of senders named by an Exchange DN or a bare email. Writes nothing.
 
-    all_entities = conn.execute(
-        "SELECT id, name, aliases, type FROM entities WHERE is_owner = 0"
-    ).fetchall()
+    - One that holds exactly one full DN is a known person (#751). It is never
+      retyped, and it is merged only into the person who holds the same full DN
+      or, alone, the same email address. Weaker matches, such as the DN's short
+      name, go to ``possibly_same``; a cut-off name goes to ``cut_off``, for
+      ``repair_dn_names``.
+    - A multi-identity sink goes to ``split_needed`` and is left alone.
+    - Any other is merged into the one person its name or aliases resolve to,
+      or retyped as ``reference`` if there is none.
+    """
+    entities = {
+        r["id"]: r
+        for r in conn.execute(
+            "SELECT id, name, aliases, type, first_seen FROM entities WHERE is_owner = 0"
+        )
+    }
+    tokens = {
+        eid: [r["name"], *(a for a in json.loads(r["aliases"] or "[]") if a)]
+        for eid, r in entities.items()
+    }
+    sender_ids = {
+        r["sender_entity_id"]
+        for r in conn.execute(
+            "SELECT DISTINCT sender_entity_id FROM observations WHERE sender_entity_id IS NOT NULL"
+        )
+    }
+    junk_ids = {
+        eid
+        for eid, r in entities.items()
+        if r["type"] == "person" and eid in sender_ids and _is_junk_sender_name(r["name"])
+    }
+    plan: dict[str, list[dict]] = {
+        "merged": [],
+        "retyped": [],
+        "split_needed": [],
+        "possibly_same": [],
+        "cut_off": [],
+    }
+    if not junk_ids:
+        return plan
 
     alias_lookup: dict[str, set[str]] = {}
     norm_lookup: dict[str, str] = {}
-    for ent in all_entities:
-        if ent["id"] in junk_ids:
+    for eid, ent in entities.items():
+        if eid in junk_ids:
             continue
-        ent_aliases = json.loads(ent["aliases"] or "[]")
-        norm = _normalize_for_dedup(ent["name"])
-        if norm and len(norm) > 2 and not is_dn_label(ent["name"], ent_aliases):
-            norm_lookup.setdefault(norm, ent["id"])
-        for alias in ent_aliases:
+        name, *aliases = tokens[eid]
+        norm = _normalize_for_dedup(name)
+        if norm and len(norm) > 2 and not is_dn_label(name, aliases):
+            norm_lookup.setdefault(norm, eid)
+        for alias in aliases:
             anorm = _normalize_for_dedup(alias)
             if anorm and len(anorm) > 2:
-                norm_lookup.setdefault(anorm, ent["id"])
+                norm_lookup.setdefault(anorm, eid)
                 if ent["type"] == "person":
-                    alias_lookup.setdefault(anorm, set()).add(ent["id"])
+                    alias_lookup.setdefault(anorm, set()).add(eid)
 
-    merged: list[dict] = []
-    retyped: list[dict] = []
-    split_needed: list[dict] = []
-    for r in junk:
-        aliases = json.loads(r["aliases"] or "[]")
-
-        distinct_targets: set[str] = set()
-        for ident in [r["name"]] + aliases:
-            if ident.startswith("/O=") or ident.startswith("/o="):
+    def loose_targets(eid: str) -> list[str]:
+        """Entities that any token of *eid* points to, first match first."""
+        found: list[str | None] = []
+        for ident in tokens[eid]:
+            if _LEGACY_DN_RE.match(ident):
                 handle = _dn_trailing_handle(ident)
-                if handle:
-                    hits = alias_lookup.get(_normalize_for_dedup(handle), set())
-                    if len(hits) == 1:
-                        distinct_targets.add(next(iter(hits)))
+                hits = alias_lookup.get(_normalize_for_dedup(handle), set()) if handle else set()
+                if len(hits) == 1:
+                    found.append(next(iter(hits)))
                 smtp = _dn_trailing_smtp(ident)
                 if smtp:
-                    tid = resolve_entity_id(conn, smtp)
-                    if tid and tid != r["id"] and tid not in junk_ids:
-                        distinct_targets.add(tid)
+                    found.append(resolve_entity_id(conn, smtp))
                 continue
             if ident.startswith("slack:"):
                 continue
             tid = resolve_entity_id(conn, ident)
-            if tid and tid != r["id"] and tid not in junk_ids:
-                distinct_targets.add(tid)
-                continue
-            norm = _normalize_for_dedup(ident)
-            if norm and len(norm) > 2 and norm in norm_lookup:
-                tid = norm_lookup[norm]
-                if tid != r["id"]:
-                    distinct_targets.add(tid)
+            if not tid or tid == eid or tid in junk_ids:
+                tid = norm_lookup.get(_normalize_for_dedup(ident))
+            found.append(tid)
+        return list(dict.fromkeys(t for t in found if t and t != eid and t not in junk_ids))
 
-        if len(distinct_targets) > 1:
-            split_needed.append(
-                {
-                    "id": r["id"],
-                    "name": r["name"],
-                    "target_count": len(distinct_targets),
-                }
-            )
+    def name_of(eid: str) -> dict:
+        return {"id": eid, "name": entities[eid]["name"]}
+
+    targets: dict[str, str] = {}
+    known: dict[str, str] = {}  # person known by one full DN -> that DN's key
+    for eid in sorted(junk_ids):
+        name, *aliases = tokens[eid]
+        dns = dn_keys(tokens[eid])
+        if len(dns) == 1 and not _is_multi_identity(name, aliases):
+            known[eid] = next(iter(dns))
             continue
-
-        target_id: str | None = None
-
-        for ident in [r["name"]] + aliases:
-            if ident.startswith("/O=") or ident.startswith("/o="):
-                handle = _dn_trailing_handle(ident)
-                if handle:
-                    hits = alias_lookup.get(_normalize_for_dedup(handle), set())
-                    if len(hits) == 1:
-                        target_id = next(iter(hits))
-                        break
-                continue
-            if ident.startswith("slack:"):
-                continue
-
-            tid = resolve_entity_id(conn, ident)
-            if tid and tid != r["id"] and tid not in junk_ids:
-                target_id = tid
-                break
-
-            norm = _normalize_for_dedup(ident)
-            if norm and len(norm) > 2 and norm in norm_lookup:
-                tid = norm_lookup[norm]
-                if tid != r["id"]:
-                    target_id = tid
-                    break
-
-        if target_id:
-            result = merge_entities(conn, target_id, r["id"], dry_run=dry_run)
-            merged.append(
-                {
-                    "junk_id": r["id"],
-                    "junk_name": r["name"],
-                    "target_id": target_id,
-                    "target_name": result["keep_name"],
-                }
-            )
+        loose = loose_targets(eid)
+        if len(loose) > 1 or _is_multi_identity(name, aliases):
+            plan["split_needed"].append({**name_of(eid), "target_count": len(loose)})
+        elif loose:
+            targets[eid] = loose[0]
         else:
-            if not dry_run:
-                conn.execute(
-                    "UPDATE entities SET type = 'reference' WHERE id = ?",
-                    (r["id"],),
-                )
-                conn.commit()
-            retyped.append(
+            plan["retyped"].append(name_of(eid))
+
+    proven, unclear = _match_known_people(entities, tokens, junk_ids, known)
+    targets.update(proven)
+
+    holders = _holders_by_token((eid, t[0], t[1:]) for eid, t in tokens.items())
+    for eid, key in known.items():
+        if eid in proven:
+            continue
+        handle = _dn_trailing_handle(key)
+        others = set(loose_targets(eid)) | unclear.get(eid, set()) | holders.get(key, set())
+        if handle:
+            others |= holders.get(_holder_key(handle), set())
+        others.discard(eid)
+        if others:
+            plan["possibly_same"].append(
                 {
-                    "id": r["id"],
-                    "name": r["name"],
+                    **name_of(eid),
+                    "others": [
+                        {"id": other, "shares_full_dn": key in dn_keys(tokens[other])}
+                        for other in sorted(others)
+                    ],
                 }
             )
+        if _is_cut_off_dn(entities[eid]["name"]):
+            plan["cut_off"].append(name_of(eid))
 
-    return {"merged": merged, "retyped": retyped, "split_needed": split_needed}
+    plan["merged"] = [
+        {
+            "junk_id": eid,
+            "junk_name": entities[eid]["name"],
+            "target_id": target_id,
+            "target_name": entities[target_id]["name"],
+        }
+        for eid, target_id in sorted(targets.items())
+    ]
+    return plan
+
+
+def _match_known_people(
+    entities: dict[str, sqlite3.Row],
+    tokens: dict[str, list[str]],
+    junk_ids: set[str],
+    known: dict[str, str],
+) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Find who each person in *known* (entity ID -> full DN key) provably is (#751).
+
+    Only the same full DN or the same email address counts as proof, and a merge
+    that would put two Slack IDs or two full DNs on one person is refused.
+    Returns the target of each proven match, and the refused or ambiguous ones.
+    """
+
+    def is_one_person(eids: Iterable[str]) -> bool:
+        return not _is_multi_identity("", [t for eid in eids for t in tokens[eid]])
+
+    people = {eid for eid, r in entities.items() if r["type"] == "person" and is_one_person([eid])}
+    by_dn: dict[str, set[str]] = {}
+    by_email: dict[str, set[str]] = {}
+    for eid, r in entities.items():
+        if eid in people:
+            for key in dn_keys(tokens[eid]):
+                by_dn.setdefault(key, set()).add(eid)
+        if r["type"] == "person" and eid not in junk_ids:
+            for email in _proof_emails(tokens[eid]):
+                by_email.setdefault(email, set()).add(eid)
+
+    targets: dict[str, str] = {}
+    unclear: dict[str, set[str]] = {}
+
+    # Same full DN: the records of one person are joined first and then stay together.
+    joined: dict[str, set[str]] = {}
+    for key in sorted(set(known.values())):
+        same = by_dn[key]
+        members = {eid for eid in same if eid in known}
+        keep = _pick_dn_holder([entities[eid] for eid in sorted(same - junk_ids or same)])
+        if not is_one_person(members | {keep}):
+            for eid in members:
+                unclear[eid] = same - {eid}
+            continue
+        targets.update({eid: keep for eid in members if eid != keep})
+        if keep in members:
+            joined[keep] = members
+
+    # Same email address, held by exactly one other person.
+    joining: dict[str, set[str]] = {}
+    for keep, members in joined.items():
+        emails = {email for eid in members for email in _proof_emails(tokens[eid])}
+        found = [by_email[email] for email in sorted(emails) if email in by_email]
+        everyone = set().union(*found)
+        if len(everyone) == 1:
+            joining.setdefault(next(iter(everyone)), set()).add(keep)
+        elif everyone:
+            unclear[keep] = everyone
+    for target_id, keeps in joining.items():
+        members = {eid for keep in keeps for eid in joined[keep]}
+        if target_id in people and is_one_person(members | {target_id}):
+            targets.update(dict.fromkeys(members, target_id))
+        else:
+            for keep in keeps:
+                unclear[keep] = {target_id}
+    return targets, unclear
+
+
+def _proof_emails(tokens: Iterable[str]) -> set[str]:
+    """Whole email addresses among *tokens*, or at the end of a full DN, without case."""
+    found: set[str] = set()
+    for token in tokens:
+        clean = normalize_alias(token).strip()
+        email = _dn_trailing_smtp(clean) if dn_key(clean) else clean
+        if email and _BARE_EMAIL_RE.match(email):
+            found.add(email.casefold())
+    return found
 
 
 def _resolve_key_via_aliases(

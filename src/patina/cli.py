@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 import typer
@@ -1539,6 +1540,13 @@ def entity_retype_cmd(
         conn.close()
 
 
+def _echo_possibly_same(pairs: Iterable[tuple[str, list[dict]]]) -> None:
+    for entity_id, others in pairs:
+        for other in others:
+            dn_note = "same full DN" if other["shares_full_dn"] else "no shared full DN"
+            typer.echo(f"  {entity_id} and {other['id']} ({dn_note})")
+
+
 @entity_app.command("fix-senders")
 def entity_fix_senders_cmd(
     confirm: bool = typer.Option(
@@ -1546,7 +1554,7 @@ def entity_fix_senders_cmd(
     ),
     home: Path | None = typer.Option(None, "--home", help="Custom home directory"),
 ) -> None:
-    """Merge or retype junk sender entities (legacy DNs and raw emails)."""
+    """Merge or retype junk sender entities (cut-off DNs and raw emails)."""
     from patina.maintenance import backup_store, fix_junk_senders
 
     db_path = get_db_path(home)
@@ -1564,6 +1572,23 @@ def entity_fix_senders_cmd(
 
         merged = result["merged"]
         retyped = result["retyped"]
+
+        if result["cut_off"]:
+            typer.echo(
+                f"Cut-off directory name, left unchanged: {len(result['cut_off'])} person(s). "
+                "Use 'patina entity repair-dn-names'."
+            )
+        if result["split_needed"]:
+            typer.echo(
+                "Several people in one record, left unchanged: "
+                f"{len(result['split_needed'])} entity(ies)."
+            )
+        if result["possibly_same"]:
+            typer.echo(
+                f"Possibly the same person, not merged: {len(result['possibly_same'])} "
+                "person(s) whose short name or other details another entity holds:"
+            )
+            _echo_possibly_same((p["id"], p["others"]) for p in result["possibly_same"])
 
         if not merged and not retyped:
             typer.echo("No junk sender entities found.")
@@ -1796,10 +1821,7 @@ def entity_repair_dn_names_cmd(
             f"Possibly the same person, not merged: {len(shared)} repaired entity(ies) "
             "whose new name another entity holds:"
         )
-        for ent in shared:
-            for other in ent["also_held_by"]:
-                dn_note = "same full DN" if other["shares_full_dn"] else "no shared full DN"
-                typer.echo(f"  {ent['id']} and {other['id']} ({dn_note})")
+        _echo_possibly_same((ent["id"], ent["also_held_by"]) for ent in shared)
 
     if review:
         typer.echo(f"Manual review, left unchanged: {len(review)} entity(ies):")
