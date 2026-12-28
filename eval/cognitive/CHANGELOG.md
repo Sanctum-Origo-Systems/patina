@@ -1,3 +1,10 @@
+## v0.46.2 (2026-12-28)
+- #761: Fix: stop entity prune from deleting people known only by a directory name ($0.00)
+- #760: Fix: never propose people with different full directory names as duplicates ($0.00)
+- #759: Fix: refuse to merge two different people with entity merge, and show the proof ($0.00)
+- #762: Fix: split mixed records by full directory name, never by short name alone ($0.00)
+Total: 4 PRs, $0.00
+
 ## v0.46.1 (2026-12-28)
 - #753: Fix: keep fix-senders from retyping or merging people known by a full directory name ($0.00)
 - #752: Fix: let the changelog job handle a second release on the same day ($0.00)
