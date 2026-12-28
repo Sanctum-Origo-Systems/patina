@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 from collections.abc import Iterable
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,6 +17,8 @@ from patina.graph import (
     IDENTIFIER_PRECEDENCE,
     _dn_trailing_handle,
     _is_multi_identity,
+    dn_display_label,
+    dn_key,
     identifier_type,
     is_dn_label,
     normalize_name,
@@ -37,6 +40,10 @@ _PROVENANCE_ADAPTER = "maintenance"
 
 class StaleSnapshotError(Exception):
     """The store was modified between preview and confirm runs."""
+
+
+class InvalidBackupError(Exception):
+    """The file is not a backup that the store can be restored from."""
 
 
 def store_snapshot_token(conn: sqlite3.Connection) -> str:
@@ -419,11 +426,95 @@ def _record_alias_changes(
         )
 
 
-def backup_store(db_path: Path) -> Path:
+def _copy_database(src: sqlite3.Connection, dest: sqlite3.Connection) -> None:
+    """Copy all committed content of src over dest in one transaction."""
+
+    def fail_if_locked(status: int, _remaining: int, _total: int) -> None:
+        # Connection.backup() retries a locked database forever. SQLite has already
+        # waited for the connection's timeout by the time it reports one here.
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise sqlite3.OperationalError("database is locked")
+
+    src.backup(dest, progress=fail_if_locked)
+
+
+def _reserve_backup_path(db_path: Path) -> Path:
+    """Create an empty backup file, never reusing one made in the same second."""
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-    backup_path = db_path.with_suffix(f".db.bak.{ts}")
-    shutil.copy2(db_path, backup_path)
+    attempt = 0
+    while True:
+        suffix = f".db.bak.{ts}" + (f"-{attempt}" if attempt else "")
+        backup_path = db_path.with_suffix(suffix)
+        try:
+            backup_path.touch(exist_ok=False)
+        except FileExistsError:
+            attempt += 1
+        else:
+            return backup_path
+
+
+def backup_store(db_path: Path) -> Path:
+    """Write every committed row, including rows only in the -wal, to a standalone file."""
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Store not found: {db_path}")
+    # mode=rw never creates the store, should it vanish after the check above.
+    uri = f"{db_path.resolve().as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as src:
+        backup_path = _reserve_backup_path(db_path)
+        try:
+            shutil.copymode(db_path, backup_path)
+            with closing(sqlite3.connect(str(backup_path))) as dest:
+                _copy_database(src, dest)
+                # The copy inherits WAL mode, which would need -wal and -shm files to open.
+                dest.execute("PRAGMA journal_mode=DELETE")
+        except BaseException:
+            backup_path.unlink(missing_ok=True)
+            raise
     return backup_path
+
+
+# Present in every store version; later tables may be missing from an older backup.
+_REQUIRED_STORE_TABLES = frozenset({"entities", "relationships", "claims", "observations"})
+
+
+def _validate_backup(conn: sqlite3.Connection, backup_path: Path) -> None:
+    try:
+        problems = [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()]
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    except sqlite3.DatabaseError as exc:
+        raise InvalidBackupError(f"Not a readable SQLite database: {backup_path} ({exc})") from exc
+    if problems != ["ok"]:
+        raise InvalidBackupError(f"Integrity check failed for {backup_path}: {problems[0]}")
+    missing = _REQUIRED_STORE_TABLES - tables
+    if missing:
+        raise InvalidBackupError(
+            f"Not a Patina store: {backup_path} (missing tables: {', '.join(sorted(missing))})"
+        )
+
+
+def restore_store(db_path: Path, backup_path: Path) -> None:
+    """Return the store to the backup's contents, discarding every later change.
+
+    The backup is validated first, and a rejected one leaves the store unchanged.
+    The copy is a single SQLite transaction on the store rather than a file swap,
+    so an existing -wal is superseded instead of replayed, and a failure part-way
+    rolls back.
+    """
+    if not backup_path.is_file():
+        raise FileNotFoundError(f"Backup not found: {backup_path}")
+    if db_path.exists() and backup_path.samefile(db_path):
+        raise InvalidBackupError(f"Backup and store are the same file: {db_path}")
+    # The immutable open below ignores a -wal, so its commits would be lost silently.
+    backup_wal = backup_path.with_name(f"{backup_path.name}-wal")
+    if backup_wal.exists() and backup_wal.stat().st_size > 0:
+        raise InvalidBackupError(f"Backup is not standalone, it has a -wal file: {backup_wal}")
+
+    # immutable=1 keeps SQLite from writing to the backup or creating files beside it.
+    uri = f"{backup_path.resolve().as_uri()}?immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as src:
+        _validate_backup(src, backup_path)
+        with closing(sqlite3.connect(str(db_path))) as dest:
+            _copy_database(src, dest)
 
 
 def rewire_entity_references(
@@ -2503,3 +2594,118 @@ def repair_sink_handle_aliases(
         "stripped": sum(len(item["removed"]) for item in stripped),
         "entities": stripped,
     }
+
+
+def _is_cut_off_dn(token: str) -> bool:
+    """True for a DN cut off before its ``CN=`` part, with or without a platform prefix."""
+    return _is_truncated_dn(normalize_alias(token))
+
+
+def _known_full_name(aliases: list[str]) -> str | None:
+    """A person's full name among *aliases*, written as ingest would name the sender.
+
+    ``Brook, Dana (Example)`` gives ``Dana Brook``. A name stored in its final
+    form wins over one that had to be rewritten.
+    """
+    names: list[tuple[bool, str]] = []
+    for alias in aliases:
+        name = normalize_alias(alias).split("(", 1)[0].strip()
+        if not _is_full_name(name):
+            continue
+        if "," in name:
+            last, first = (p.strip() for p in name.split(",", 1))
+            name = f"{first} {last}".strip()
+        # Initials and all-caps or all-lowercase directory names are still names.
+        probe = name.replace(".", "")
+        if probe.isupper() or probe.islower():
+            probe = probe.title()
+        if _is_full_name(name) and is_plausible_person_name(probe):
+            names.append((name != alias, name))
+    return min(names, key=lambda n: n[0])[1] if names else None
+
+
+def plan_dn_name_repairs(conn: sqlite3.Connection) -> dict:
+    """Plan the repair of cut-off DNs stored as names or aliases before #731. Writes nothing.
+
+    Only entities holding a cut-off DN are looked at. Their cut-off aliases are
+    removed, and a cut-off name is replaced by the first available of a known
+    full name, the short name of the full DN, or the full DN.
+
+    ``review`` lists the entities that are left alone: a multi-identity sink,
+    whose cut-off name is its neutral label, and one with no usable new name.
+    """
+    repairs: list[dict] = []
+    review: list[dict] = []
+    for r in conn.execute("SELECT id, name, aliases FROM entities ORDER BY id").fetchall():
+        aliases = [a for a in json.loads(r["aliases"] or "[]") if a]
+        cut_off = [a for a in aliases if _is_cut_off_dn(a)]
+        name_is_cut_off = _is_cut_off_dn(r["name"])
+        if not cut_off and not name_is_cut_off:
+            continue
+
+        # One spelling per DN: letter case does not make another person.
+        dns: dict[str, str] = {}
+        for token in sorted([r["name"], *aliases]):
+            key = dn_key(token)
+            if key:
+                dns.setdefault(key, normalize_alias(token).strip())
+
+        new_name = r["name"]
+        reason = None
+        if len(dns) > 1:
+            reason = "different full DNs"
+        elif _is_multi_identity(r["name"], aliases):
+            reason = "several Slack IDs"
+        elif name_is_cut_off:
+            label = dn_display_label(next(iter(dns.values()))) if dns else None
+            new_name = _known_full_name(aliases) or label
+            if new_name is None:
+                reason = "no full DN or known full name"
+
+        if reason:
+            review.append(
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "reason": reason,
+                    "dns": list(dns.values()),
+                    "cut_off_aliases": cut_off,
+                }
+            )
+            continue
+        repairs.append(
+            {
+                "id": r["id"],
+                "old_name": r["name"],
+                "new_name": new_name,
+                "aliases": [a for a in aliases if a not in cut_off],
+                "removed_aliases": cut_off,
+            }
+        )
+    return {"repairs": repairs, "review": review}
+
+
+def repair_dn_names(conn: sqlite3.Connection, *, confirm: bool = False) -> dict:
+    """Repair cut-off DN names and aliases; see ``plan_dn_name_repairs`` for the rules.
+
+    Dry-run by default. With ``confirm`` the store is backed up before the first
+    write. No other writer can get in between the backup, the plan and the
+    update, so the backup is exactly the store as it was before the repair.
+    """
+    if not confirm:
+        return {**plan_dn_name_repairs(conn), "backup": None}
+
+    backup_path = None
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        plan = plan_dn_name_repairs(conn)
+        db_path = _store_file_path(conn)
+        if plan["repairs"] and db_path is not None:
+            backup_path = str(backup_store(db_path))
+        for item in plan["repairs"]:
+            conn.execute(
+                "UPDATE entities SET name = ?, aliases = ? WHERE id = ?",
+                (item["new_name"], json.dumps(item["aliases"]), item["id"]),
+            )
+            _record_alias_changes(conn, item["id"], removed=item["removed_aliases"])
+    return {**plan, "backup": backup_path}

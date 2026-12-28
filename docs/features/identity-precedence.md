@@ -88,6 +88,52 @@ suggestion. It never merges people at ingest, whichever of them arrives first:
 A handle that a source really sent as the sender's name is stored as an alias,
 so it still matches as a handle.
 
+## Repairing stored cut-off names
+
+Ingest no longer stores cut-off DNs, but entities created earlier may still
+have one as their name or among their aliases. `patina entity repair-dn-names`
+repairs them:
+
+```bash
+patina entity repair-dn-names                          # dry run: writes nothing
+patina entity repair-dn-names --confirm                # back up the store, then apply
+patina entity repair-dn-names --restore <backup-path>  # undo
+```
+
+The dry run prints each affected entity's ID, old name, new name and the
+aliases to remove.
+
+- **Aliases:** cut-off aliases are removed, and each removal is recorded in the
+  alias provenance. Every other alias stays, including the full DN.
+- **Names:** a cut-off name becomes the first available of a known full name
+  among the aliases, the short name of the full DN, or the full DN itself. Any
+  other name is kept.
+- **Everything else** is unchanged. No entity is merged, deleted or given a new
+  ID.
+
+Some entities that hold a cut-off DN need a person to decide. They are listed
+under "Manual review" and are never changed:
+
+- Entities with different full DNs (ignoring letter case) or with several Slack
+  IDs. These are multi-identity sinks, and a cut-off DN is their neutral name.
+- Entities with a cut-off name and neither a full DN nor a known full name. A
+  handle or an email alone is not used as the new name.
+
+Stop any running ingest or heartbeat before `--confirm`: one that read the store
+earlier could write a cut-off alias back. If the store is locked, the command
+exits non-zero and changes nothing.
+
+`--confirm` prints the path of the backup it made. If there is nothing to
+repair, it says so and makes no backup.
+
+`--restore` returns the **whole store** to that backup, so anything ingested
+after the backup is lost too. Stop any running ingest or heartbeat first. If
+the backup is missing or is not a valid Patina store, the command exits
+non-zero and leaves the store unchanged.
+
+Before `--confirm` is run on the live store, the Observer posts the dry-run
+output and the Owner approves it.
+
 ## Consumers
 
 - **`resolve_entity_id`** (`graph.py`) resolves Slack IDs first (phase 2), then
