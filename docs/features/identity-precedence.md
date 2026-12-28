@@ -199,9 +199,9 @@ and whose name doesn't look like a person's, such as leftovers from text
 extraction. A name alone is no reason to delete a person who can be identified,
 so these are kept:
 
-- **Full DN:** the name only comes from a DN the person holds: the full DN
-  itself, its short name, or a cut-off DN. Such a name says nothing about who it
-  is.
+- **Full DN**, as the name or an alias. If the name only comes from that DN (the
+  full DN itself, its short name, or a cut-off DN), it says nothing about who it
+  is, and the command counts this person separately.
 - **Slack ID**, as the name or an alias.
 - **Email address**, as the name or an alias, unless it is clearly automated,
   such as `no-reply@` or `notifications@`.

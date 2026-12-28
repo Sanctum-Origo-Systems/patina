@@ -1607,11 +1607,12 @@ def _is_known_by_dn_only(name: str, aliases: list[str]) -> bool:
 def _known_by(name: str, aliases: list[str]) -> str | None:
     """Which identifier of one person says that a record is a person, whatever its name looks like.
 
-    "dn", "slack_id" or "email", or None if there is no such identifier or the
-    name is clearly not a person's (#767). An automated address identifies nobody.
+    "dn_only" if the name itself comes from a full DN they hold, otherwise "dn",
+    "slack_id" or "email". None if there is no such identifier or the name is
+    clearly not a person's (#767). An automated address identifies nobody.
     """
     if _is_known_by_dn_only(name, aliases):
-        return "dn"
+        return "dn_only"
     if _BARE_EMAIL_RE.match(name):
         is_other = is_automated_address(name) or is_non_person(name)
     else:
@@ -1620,6 +1621,8 @@ def _known_by(name: str, aliases: list[str]) -> str | None:
     if is_other:
         return None
     tokens = [name, *aliases]
+    if dn_keys(tokens):
+        return "dn"
     if _collect_slack_ids(tokens):
         return "slack_id"
     if any(not (is_automated_address(e) or is_non_person(e)) for e in _proof_emails(tokens)):
@@ -1636,8 +1639,8 @@ def prune_non_person_entities(
     """Delete entities that never sent anything and don't look like a person.
 
     A person is kept if their name only comes from a full DN they hold (#758), or
-    if they hold a Slack ID or a personal email address and their name isn't
-    clearly a non-person's (#767). A record named by one of our own repairs is
+    if they hold a full DN, a Slack ID or a personal email address and their name
+    isn't clearly a non-person's (#767). A record named by one of our own repairs is
     kept too. They are listed under ``kept`` when the name check alone would have
     pruned them, with ``known_by`` as the reason.
     """

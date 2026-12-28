@@ -1422,7 +1422,8 @@ def entity_prune_cmd(
         result = prune_non_person_entities(conn, dry_run=not confirm, snapshot_token=token)
 
         reasons = {
-            "dn": "person(s) known only by an Exchange directory name",
+            "dn_only": "person(s) known only by an Exchange directory name",
+            "dn": "person(s) who hold an Exchange directory name",
             "slack_id": "person(s) known by a Slack ID",
             "email": "person(s) known by an email address",
             "sink": "record(s) named by a repair (/O=SINK/...)",

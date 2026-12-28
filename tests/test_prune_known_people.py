@@ -75,6 +75,12 @@ def test_cut_off_name_next_to_a_full_dn_is_kept(db_conn, name, dns):
     assert _prune(db_conn) == (set(), {"p1"})
 
 
+def test_person_with_a_handle_and_a_full_dn_is_kept(db_conn):
+    """A source really sent this handle, so it is no label, but the DN identifies them (#767)."""
+    _add(db_conn, "p1", "jexample", ["jexample", SHORT_DN])
+    assert _prune(db_conn) == (set(), {"p1"})
+
+
 def test_claims_and_relationships_of_a_kept_person_stay(db_conn):
     _add(db_conn, "p1", FRAGMENT_DN, [FRAGMENT_DN])
     _add(db_conn, "p2", "Dana Brook")
@@ -101,8 +107,6 @@ def test_claims_and_relationships_of_a_kept_person_stay(db_conn):
     [
         ("jexample", []),
         ("jexample", ["jexample"]),
-        # A source really sent this handle, so it is no label from the DN.
-        ("jexample", ["jexample", SHORT_DN]),
         (CUT_OFF, [CUT_OFF]),
         ("Build Bot", [SHORT_DN]),
         ("noreply@example.com", [SHORT_DN]),

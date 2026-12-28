@@ -88,6 +88,16 @@ def test_person_with_a_slack_id_is_kept(db_conn, name, alias):
     assert _prune(db_conn) == (set(), {"p1": "slack_id"})
 
 
+@pytest.mark.parametrize("dn", [SHORT_DN, SHORT_DN.upper()])
+@pytest.mark.parametrize(
+    ("name", "known_by"),
+    [("jexample", "dn"), ("dbrook", "dn"), ("dana (contractor)", "dn"), (SHORT_DN, "dn_only")],
+)
+def test_person_with_a_full_dn_is_kept(db_conn, name, known_by, dn):
+    _add(db_conn, "p1", name, [name, dn, SLACK_ID])
+    assert _prune(db_conn) == (set(), {"p1": known_by})
+
+
 def test_handle_with_a_personal_address_is_kept(db_conn):
     _add(db_conn, "p1", "jexample", ["jexample@example.com"])
     assert _prune(db_conn) == (set(), {"p1": "email"})
@@ -121,7 +131,7 @@ def test_record_named_by_a_repair_is_kept(db_conn, name, kind):
         "Example Team list",
     ],
 )
-@pytest.mark.parametrize("aliases", [[], [SLACK_ID], ["jexample@example.com"]])
+@pytest.mark.parametrize("aliases", [[], [SLACK_ID], ["jexample@example.com"], [SHORT_DN]])
 def test_a_name_that_is_clearly_no_person_is_pruned(db_conn, name, aliases):
     _add(db_conn, "e1", name, aliases)
     assert _prune(db_conn) == ({"e1"}, {})
@@ -179,6 +189,7 @@ def test_command_prints_who_was_kept_and_why(db_conn, db_path, confirm, with_jun
     _add(db_conn, "p3", "jexample", [SLACK_ID])
     _add(db_conn, "p4", SHORT_DN)
     _add(db_conn, "p5", "/O=SINK/0a1b2c3d")
+    _add(db_conn, "p6", "jexample", ["jexample", SHORT_DN])
     if with_junk:
         _add(db_conn, "e1", "Build Bot")
     args = ["entity", "prune", "--non-person", *confirm, "--home", str(db_path.parent)]
@@ -187,6 +198,7 @@ def test_command_prints_who_was_kept_and_why(db_conn, db_path, confirm, with_jun
     assert "Kept 2 person(s) known by an email address." in result.output
     assert "Kept 1 person(s) known by a Slack ID." in result.output
     assert "Kept 1 person(s) known only by an Exchange directory name." in result.output
+    assert "Kept 1 person(s) who hold an Exchange directory name." in result.output
     assert "Kept 1 record(s) named by a repair (/O=SINK/...)." in result.output
     # The preview and the output name who goes, not who stays.
     assert "jordan.example" not in result.output
