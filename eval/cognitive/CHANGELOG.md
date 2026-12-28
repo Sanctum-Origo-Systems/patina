@@ -1,6 +1,7 @@
 ## v0.46.0 (2026-12-28)
 - #745: Feat: add patina version, for the command and the MCP server ($1.21)
-Total: 1 PRs, $1.21
+- #748: Fix: don't show an ID fragment from a directory name as a person's name ($0.00)
+Total: 2 PRs, $1.21
 
 ## v0.45.0 (2026-12-28)
 - #736: Feat: resolve full Exchange DNs regardless of case or cut-off name ($4.73)
