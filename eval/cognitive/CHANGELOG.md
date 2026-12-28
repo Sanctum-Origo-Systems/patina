@@ -1,3 +1,8 @@
+## v0.46.3 (2026-12-28)
+- #768: Fix: stop entity prune from deleting people known only by an email address or Slack ID ($0.00)
+- #766: Fix: keep people known only by an email address when fix-senders cleans up ($0.00)
+Total: 2 PRs, $0.00
+
 ## v0.46.2 (2026-12-28)
 - #761: Fix: stop entity prune from deleting people known only by a directory name ($0.00)
 - #760: Fix: never propose people with different full directory names as duplicates ($0.00)
