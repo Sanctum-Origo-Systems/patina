@@ -1699,6 +1699,76 @@ def entity_repair_sink_handles_cmd(
         conn.close()
 
 
+@entity_app.command("repair-dn-names")
+def entity_repair_dn_names_cmd(
+    confirm: bool = typer.Option(
+        False, "--confirm", help="Apply changes (preview only without this flag)"
+    ),
+    restore: Path | None = typer.Option(
+        None, "--restore", help="Return the store to this backup, discarding later changes"
+    ),
+    home: Path | None = typer.Option(None, "--home", help="Custom home directory"),
+) -> None:
+    """Repair names and aliases that are Exchange DNs cut off before their CN= part."""
+    import sqlite3
+
+    from patina.maintenance import InvalidBackupError, repair_dn_names, restore_store
+
+    if confirm and restore is not None:
+        typer.echo("Use either --confirm or --restore, not both.", err=True)
+        raise typer.Exit(1)
+
+    db_path = get_db_path(home)
+    if not db_path.exists():
+        typer.echo("Patina not initialized. Run 'patina init' first.", err=True)
+        raise typer.Exit(1)
+
+    if restore is not None:
+        try:
+            restore_store(db_path, restore)
+        except (FileNotFoundError, InvalidBackupError, sqlite3.Error) as e:
+            typer.echo(f"Restore failed, store unchanged: {e}", err=True)
+            raise typer.Exit(1)
+        typer.echo(f"Restored {db_path} from {restore}")
+        return
+
+    conn = connect(db_path)
+    try:
+        result = repair_dn_names(conn, confirm=confirm)
+    finally:
+        conn.close()
+
+    repairs, review = result["repairs"], result["review"]
+    if result["backup"]:
+        typer.echo(f"Backup: {result['backup']}")
+
+    if repairs:
+        mode = "Repaired" if confirm else "Would repair"
+        typer.echo(f"{mode} {len(repairs)} entity(ies):")
+        for ent in repairs:
+            kept = " (unchanged)" if ent["new_name"] == ent["old_name"] else ""
+            typer.echo(f"  {ent['id']}")
+            typer.echo(f"    old name: {ent['old_name']}")
+            typer.echo(f"    new name: {ent['new_name']}{kept}")
+            for alias in ent["removed_aliases"]:
+                typer.echo(f"    remove alias: {alias}")
+    else:
+        typer.echo("Nothing to repair.")
+
+    if review:
+        typer.echo(f"Manual review, left unchanged: {len(review)} entity(ies):")
+        for ent in review:
+            typer.echo(f"  {ent['id']} ({ent['reason']})")
+            typer.echo(f"    name: {ent['name']}")
+            for dn in ent["dns"]:
+                typer.echo(f"    full DN: {dn}")
+            for alias in ent["cut_off_aliases"]:
+                typer.echo(f"    cut-off alias: {alias}")
+
+    if repairs and not confirm:
+        typer.echo(f"{len(repairs)} repair(s) proposed — re-run with --confirm to apply")
+
+
 @entity_app.command("list")
 def entity_list_cmd(
     entity_type: str = typer.Option(
