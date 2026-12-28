@@ -159,6 +159,24 @@ _ROLE_NOUNS = frozenset(
     }
 )
 
+# Words of the two lists above that are also surnames (#769). When in doubt, a word
+# belongs here: it only matters for a record that holds an identifier of one person.
+_SURNAME_WORDS = frozenset(
+    {
+        "bureau",
+        "center",
+        "chief",
+        "council",
+        "head",
+        "lead",
+        "officer",
+        "planner",
+        "president",
+        "press",
+        "service",
+    }
+)
+
 _NON_PERSON_SUFFIXES = (
     " bot",
     " Bot",
@@ -352,6 +370,26 @@ def is_organization(name: str) -> bool:
         return False
     last = words[-1].lower().rstrip(".,;!?")
     return last in _ORG_SUFFIX_WORDS or last in _ROLE_NOUNS
+
+
+def _may_be_surname(name: str) -> bool:
+    """True if the organization word that ends *name* can also be a person's surname.
+
+    Not in a longer name, or after a word that only an organization or a role
+    has, such as "Example Research Council" or "Department Head".
+    """
+    *given, last = (w.lower().rstrip(".,;!?") for w in name.split())
+    clear_words = (_ORG_SUFFIX_WORDS | _ROLE_NOUNS | _NON_NAME_NOUNS) - _SURNAME_WORDS
+    return len(given) in (1, 2) and last in _SURNAME_WORDS and clear_words.isdisjoint(given)
+
+
+def is_person_with_organization_word(name: str, identifiers: list[str]) -> bool:
+    """True for a person whose surname makes ``is_organization(name)`` true (#769).
+
+    ``Robin Head`` is one only if *identifiers* hold a full DN, a Slack ID or a
+    personal email address. The name alone can't tell.
+    """
+    return _may_be_surname(name) and _known_by(name, identifiers) is not None
 
 
 _LEGACY_DN_RE = re.compile(r"^/[Oo]=")
@@ -1912,20 +1950,35 @@ def retype_organization_entities(
     dry_run: bool = False,
     snapshot_token: str | None = None,
 ) -> dict:
+    """Retype people whose name ends like an organization's.
+
+    A person whose last word is also a surname, and who can be identified, stays
+    one and is listed under ``kept`` (#769). The DNs that their messages name
+    count too: Outlook sends a DN next to the name, not as the sender.
+    """
     if not dry_run:
         _check_snapshot_token(conn, snapshot_token)
     rows = conn.execute(
-        "SELECT id, name FROM entities WHERE type = 'person' AND is_owner = 0"
+        "SELECT id, name, aliases FROM entities"
+        " WHERE type = 'person' AND is_owner = 0 ORDER BY name, id"
     ).fetchall()
 
     to_retype = []
+    kept = []
     for r in rows:
-        if is_organization(r["name"]):
-            to_retype.append({"id": r["id"], "name": r["name"]})
+        if not is_organization(r["name"]):
+            continue
+        ent = {"id": r["id"], "name": r["name"]}
+        aliases = [a for a in json.loads(r["aliases"] or "[]") if a]
+        if is_person_with_organization_word(r["name"], [*aliases, *_message_dns(conn, r["id"])]):
+            kept.append(ent)
+        else:
+            to_retype.append(ent)
 
     result = {
         "retyped": len(to_retype),
         "entities": to_retype,
+        "kept": kept,
     }
 
     if dry_run or not to_retype:

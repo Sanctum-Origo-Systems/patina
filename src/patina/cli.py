@@ -1559,6 +1559,11 @@ def entity_retype_cmd(
 
         result = retype_organization_entities(conn, dry_run=not confirm, snapshot_token=token)
 
+        if result["kept"]:
+            typer.echo(f"Could be a surname, left unchanged: {len(result['kept'])} person(s):")
+            for ent in result["kept"]:
+                typer.echo(f"  {ent['name']}")
+
         if result["retyped"] == 0:
             typer.echo("No person entities to retype as organization.")
             return

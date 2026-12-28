@@ -211,6 +211,27 @@ A record whose name is clearly not a person's, such as "Build Bot" or
 `no-reply@example.com`, is pruned whatever it holds. The command prints how many
 were kept for each reason.
 
+## Telling a person from an organization
+
+`patina entity retype`, and ingest for a new sender, treat a name as an
+organization's if its last word is on a list, such as "Example Foundation" or
+"Example Services LLC". Some words on the list are also surnames
+(`_SURNAME_WORDS` in `maintenance.py`), such as "Head", "Press" or "Council". A
+name of two or three words that ends in one of them stays a person's if an
+identifier of one person is known: a full DN, a Slack ID, or an email address
+that isn't clearly automated.
+
+- **Where the identifier comes from:** the name and aliases, and the full DN that
+  Outlook sends next to a display name. That DN is stored with the message and
+  is not added to the aliases.
+- **A clear word before it decides:** "Example Research Council" and
+  "Department Head" are not people's names.
+- **Without an identifier,** "Robin Head" still becomes an organization. A
+  calendar organizer who is given by name only has none.
+- **A stored type is not changed by later messages.** `retype` only turns people
+  into organizations, never the other way round. It lists the people it kept
+  under "Could be a surname, left unchanged".
+
 ## Cleaning up junk senders
 
 `patina entity fix-senders` (`fix_junk_senders`) looks at senders whose name is
