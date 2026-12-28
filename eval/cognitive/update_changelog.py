@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -16,6 +17,11 @@ ARCHIVE_PATH = CHANGELOG_DIR / "changelog-archive.md"
 PYPROJECT_PATH = CHANGELOG_DIR.parent.parent / "pyproject.toml"
 REPO_DIR = CHANGELOG_DIR.parent.parent
 README_PATH = REPO_DIR / "README.md"
+
+# Everything a run may change, relative to REPO_DIR.
+_CHANGELOG_FILE = "eval/cognitive/CHANGELOG.md"
+_ARCHIVE_FILE = "eval/cognitive/changelog-archive.md"
+_JOB_FILES = (_CHANGELOG_FILE, _ARCHIVE_FILE, "pyproject.toml", "uv.lock", "README.md")
 
 MINOR_PREFIXES = ("feat:",)
 PATCH_PREFIXES = ("fix:", "refactor:", "test:", "docs:")
@@ -30,6 +36,10 @@ _README_PIN_RE = re.compile(r"(patina\.git@v)\d+\.\d+\.\d+")
 
 _BOT_NAME = "github-actions[bot]"
 _BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+
+
+class ChangelogError(RuntimeError):
+    """A step of the daily job failed, so no changelog PR was made or updated."""
 
 
 def clean_title(title: str) -> str:
@@ -317,7 +327,11 @@ def existing_pr_numbers(changelog_path: Path | None = None) -> set[int]:
 
 
 def find_open_changelog_pr(repo: str) -> dict | None:
-    """Return the open chore/changelog-* PR as {"number", "headRefName"}, or None."""
+    """Return the open chore/changelog-* PR as {"number", "headRefName"}, or None.
+
+    Raises ChangelogError when gh fails: taking that for "no open PR" would open
+    a second PR for the same release.
+    """
     result = subprocess.run(
         [
             "gh",
@@ -337,7 +351,9 @@ def find_open_changelog_pr(repo: str) -> dict | None:
         capture_output=True,
         text=True,
     )
-    if result.returncode != 0 or not result.stdout.strip():
+    if result.returncode != 0:
+        raise ChangelogError(f"could not look up the open changelog PR: {result.stderr.strip()}")
+    if not result.stdout.strip():
         return None
     prs = json.loads(result.stdout)
     return prs[0] if prs else None
@@ -345,7 +361,10 @@ def find_open_changelog_pr(repo: str) -> dict | None:
 
 def has_open_changelog_pr(repo: str) -> bool:
     """Check if an open PR already exists from a chore/changelog-* branch."""
-    return find_open_changelog_pr(repo) is not None
+    try:
+        return find_open_changelog_pr(repo) is not None
+    except ChangelogError:
+        return False
 
 
 def fetch_merged_prs(repo: str, since_days: int = 1) -> list[dict]:
@@ -391,6 +410,76 @@ def _bot_env() -> dict[str, str]:
     }
 
 
+def _step(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """Run one command of the job in the repo, and stop the job if it fails."""
+    result = subprocess.run(cmd, cwd=REPO_DIR, **kwargs)
+    if result.returncode != 0:
+        detail = f": {result.stderr.strip()}" if result.stderr else ""
+        raise ChangelogError(f"`{' '.join(cmd)}` failed (exit {result.returncode}){detail}")
+    return result
+
+
+def _try(cmd: list[str]) -> bool:
+    """Run one clean-up command. A failure is printed and doesn't hide the first error."""
+    result = subprocess.run(cmd, cwd=REPO_DIR, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"  Clean-up: `{' '.join(cmd)}` failed: {result.stderr.strip()}", file=sys.stderr)
+    return result.returncode == 0
+
+
+def _discard_changes_and_return_to_main() -> bool:
+    """Undo uncommitted changes to the job's own files, then check out main."""
+    for name in _JOB_FILES:
+        in_head = subprocess.run(
+            ["git", "cat-file", "-e", f"HEAD:{name}"], cwd=REPO_DIR, capture_output=True
+        )
+        if in_head.returncode == 0:
+            _try(["git", "restore", "--source=HEAD", "--staged", "--worktree", "--", name])
+        else:
+            _try(["git", "rm", "--cached", "--quiet", "--ignore-unmatch", "--", name])
+            (REPO_DIR / name).unlink(missing_ok=True)
+    return _try(["git", "checkout", "main"])
+
+
+def free_branch_name(stamp: str) -> str:
+    """Return chore/changelog-{stamp}, or the first -2, -3, ... free here and on origin."""
+    base = f"chore/changelog-{stamp}"
+    local = _step(
+        ["git", "for-each-ref", "--format=%(refname)", f"refs/heads/{base}*"],
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    remote = _step(
+        ["git", "ls-remote", "--heads", "origin", f"refs/heads/{base}*"],
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    taken = {ref.removeprefix("refs/heads/") for ref in (*local, *remote)}
+    name, n = base, 1
+    while name in taken:
+        n += 1
+        name = f"{base}-{n}"
+    return name
+
+
+def _stage(*, version_files: bool, readme: bool) -> bool:
+    """Stage the job's changes. Returns whether there is anything to commit."""
+    files = [_CHANGELOG_FILE]
+    if ARCHIVE_PATH.exists():
+        files.append(_ARCHIVE_FILE)
+    if version_files:
+        files += ["pyproject.toml", "uv.lock"]
+    if readme:
+        files.append("README.md")
+    for name in files:
+        _step(["git", "add", name])
+    cmd = ["git", "diff", "--cached", "--quiet"]
+    code = subprocess.run(cmd, cwd=REPO_DIR, capture_output=True).returncode
+    if code > 1:
+        raise ChangelogError(f"`{' '.join(cmd)}` failed (exit {code})")
+    return code == 1
+
+
 def update_open_pr(repo: str, open_pr: dict, prs: list[dict]) -> None:
     """Add new merged PRs to an open changelog PR's branch, building on its head.
 
@@ -427,6 +516,22 @@ def update_open_pr(repo: str, open_pr: dict, prs: list[dict]) -> None:
         subprocess.run(["git", "checkout", "main"], cwd=REPO_DIR)
         return
 
+    start = _step(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    try:
+        pr_title = _add_to_branch(repo, open_pr, new_prs, main_existing, main_version)
+    except BaseException:
+        # Drop an unpushed commit too, or the next run would take its entries for published.
+        if _discard_changes_and_return_to_main():
+            _try(["git", "branch", "--force", branch, start])
+        raise
+    _step(["git", "checkout", "main"])
+    print(f"Updated PR #{number}: {pr_title}" if pr_title else "No changes to commit.")
+
+
+def _add_to_branch(
+    repo: str, open_pr: dict, new_prs: list[dict], main_existing: set[int], main_version: str
+) -> str | None:
+    """Commit new_prs on the checked-out PR branch and publish. Returns the PR's title."""
     block_version, block_entries = top_block()
     titles = [title for n, title in block_entries if n not in main_existing]
     titles += [pr["title"] for pr in new_prs]
@@ -440,7 +545,7 @@ def update_open_pr(repo: str, open_pr: dict, prs: list[dict]) -> None:
     version_changed = current_version() != version
     if version_changed:
         set_version(version)
-        subprocess.run(["uv", "lock"], cwd=REPO_DIR, check=True)
+        _step(["uv", "lock"])
         print(f"  Set version to {version}")
 
     # Independent of version_changed, so a drifted pin is corrected too.
@@ -455,57 +560,31 @@ def update_open_pr(repo: str, open_pr: dict, prs: list[dict]) -> None:
 
     trim_changelog()
 
-    subprocess.run(["git", "add", "eval/cognitive/CHANGELOG.md"], cwd=REPO_DIR)
-    subprocess.run(
-        ["git", "add", "eval/cognitive/changelog-archive.md"],
-        cwd=REPO_DIR,
-        capture_output=True,
-    )
-    if version_changed:
-        subprocess.run(["git", "add", "pyproject.toml"], cwd=REPO_DIR)
-        subprocess.run(["git", "add", "uv.lock"], cwd=REPO_DIR)
-    if readme_changed:
-        subprocess.run(["git", "add", "README.md"], cwd=REPO_DIR)
-
-    diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=REPO_DIR, capture_output=True)
-    if diff.returncode == 0:
-        print("No changes to commit.")
-        subprocess.run(["git", "checkout", "main"], cwd=REPO_DIR)
-        return
+    if not _stage(version_files=version_changed, readme=readme_changed):
+        return None
 
     refs = ", ".join(f"#{pr['number']}" for pr in new_prs)
-    commit_msg = f"chore: add {refs} to v{version} changelog"
-    subprocess.run(["git", "commit", "-m", commit_msg], cwd=REPO_DIR, env=_bot_env())
-    subprocess.run(["git", "push", "origin", branch], cwd=REPO_DIR)
+    _step(["git", "commit", "-m", f"chore: add {refs} to v{version} changelog"], env=_bot_env())
 
+    # Edit before the push: if either fails, the next run finds the entries missing on
+    # the branch and does both again. After a push it would skip a failed edit for good.
     added = len([n for n, _ in top_block()[1] if n not in main_existing])
     stamp = date.today().isoformat()
     pr_title = f"chore: update changelog and version (v{version})"
     pr_body = f"Daily changelog update ({stamp}). {added} PR(s) added."
-    subprocess.run(
-        [
-            "gh",
-            "pr",
-            "edit",
-            str(number),
-            "--repo",
-            repo,
-            "--title",
-            pr_title,
-            "--body",
-            pr_body,
-        ],
-        cwd=REPO_DIR,
-    )
-    subprocess.run(["git", "checkout", "main"], cwd=REPO_DIR)
-    print(f"Updated PR #{number}: {pr_title}")
+    number = str(open_pr["number"])
+    _step(["gh", "pr", "edit", number, "--repo", repo, "--title", pr_title, "--body", pr_body])
+    _step(["git", "push", "origin", open_pr["headRefName"]])
+    return pr_title
 
 
 def daily(repo: str, since_days: int = 1) -> None:
     """Batch changelog + version bump for all PRs merged since last run.
 
     With an open chore/changelog-* PR, the new PRs are added to that PR's
-    branch; otherwise a new branch and PR are created.
+    branch; otherwise a new branch and PR are created. If a step fails, the run
+    is undone, so the next one starts again from a clean main, and ChangelogError
+    is raised.
     """
     open_pr = find_open_changelog_pr(repo)
 
@@ -524,6 +603,35 @@ def daily(repo: str, since_days: int = 1) -> None:
         print("All merged PRs already in changelog.")
         return
 
+    stamp = date.today().isoformat()
+    branch = free_branch_name(stamp)
+    created = pushed = False
+    try:
+        pr_title = _write_entries(new_prs)
+        _step(["git", "checkout", "-b", branch])
+        created = True
+        _step(["git", "commit", "-m", pr_title], env=_bot_env())
+        _step(["git", "push", "-u", "origin", branch])
+        pushed = True
+        pr_body = f"Daily changelog update ({stamp}). {len(new_prs)} PR(s) added."
+        _step(
+            ["gh", "pr", "create", "--title", pr_title, "--body", pr_body]
+            + ["--base", "main", "--head", branch]
+        )
+    except BaseException:
+        back = _discard_changes_and_return_to_main()
+        # Only this run's own branch: a retry shouldn't leave one more behind each time.
+        if created and back:
+            _try(["git", "branch", "-D", branch])
+        if pushed:
+            _try(["git", "push", "origin", "--delete", branch])
+        raise
+    print(f"Created PR: {pr_title}")
+    _step(["git", "checkout", "main"])
+
+
+def _write_entries(new_prs: list[dict]) -> str:
+    """Write new_prs and the version they lead to, and stage it. Returns the PR's title."""
     titles = [pr["title"] for pr in new_prs]
     kind = highest_bump_type(titles)
     new_version = None
@@ -531,7 +639,7 @@ def daily(repo: str, since_days: int = 1) -> None:
     if kind:
         new_version = bump_version(kind)
         if new_version:
-            subprocess.run(["uv", "lock"], cwd=REPO_DIR, check=True)
+            _step(["uv", "lock"])
             print(f"  Bumped version to {new_version}")
             readme_changed = set_readme_pin(new_version)
             if readme_changed:
@@ -546,40 +654,9 @@ def daily(repo: str, since_days: int = 1) -> None:
 
     trim_changelog()
 
-    stamp = date.today().isoformat()
-    branch = f"chore/changelog-{stamp}"
-    subprocess.run(["git", "checkout", "-b", branch], cwd=REPO_DIR)
-    subprocess.run(["git", "add", "eval/cognitive/CHANGELOG.md"], cwd=REPO_DIR)
-    subprocess.run(
-        ["git", "add", "eval/cognitive/changelog-archive.md"],
-        cwd=REPO_DIR,
-        capture_output=True,
-    )
-    if new_version:
-        subprocess.run(["git", "add", "pyproject.toml"], cwd=REPO_DIR)
-        subprocess.run(["git", "add", "uv.lock"], cwd=REPO_DIR)
-    if readme_changed:
-        subprocess.run(["git", "add", "README.md"], cwd=REPO_DIR)
-
-    diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=REPO_DIR, capture_output=True)
-    if diff.returncode == 0:
-        print("No changes to commit.")
-        subprocess.run(["git", "checkout", "main"], cwd=REPO_DIR)
-        return
-
-    version_suffix = f" (v{new_version})" if new_version else ""
-    commit_msg = f"chore: update changelog and version{version_suffix}"
-    subprocess.run(["git", "commit", "-m", commit_msg], cwd=REPO_DIR, env=_bot_env())
-    subprocess.run(["git", "push", "-u", "origin", branch], cwd=REPO_DIR)
-
-    pr_title = f"chore: update changelog and version{version_suffix}"
-    pr_body = f"Daily changelog update ({stamp}). {len(new_prs)} PR(s) added."
-    subprocess.run(
-        ["gh", "pr", "create", "--title", pr_title, "--body", pr_body, "--base", "main"],
-        cwd=REPO_DIR,
-    )
-    subprocess.run(["git", "checkout", "main"], cwd=REPO_DIR)
-    print(f"Created PR: {pr_title}")
+    if not _stage(version_files=bool(new_version), readme=readme_changed):
+        raise ChangelogError("the new entries changed nothing to commit")
+    return "chore: update changelog and version" + (f" (v{new_version})" if new_version else "")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -614,7 +691,11 @@ def main(argv: list[str] | None = None) -> None:
                 subprocess.run(["uv", "lock"], cwd=REPO_DIR, check=True)
                 print(f"Bumped version to {new_version}")
     elif args.command == "daily":
-        daily(args.repo, args.since_days)
+        try:
+            daily(args.repo, args.since_days)
+        except ChangelogError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
     else:
         parser.print_help()
 
