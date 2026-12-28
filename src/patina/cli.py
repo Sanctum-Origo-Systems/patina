@@ -1735,9 +1735,10 @@ def entity_repair_dn_names_cmd(
     ),
     home: Path | None = typer.Option(None, "--home", help="Custom home directory"),
 ) -> None:
-    """Repair names and aliases that are Exchange DNs cut off before their CN= part."""
+    """Repair names and aliases that are cut-off Exchange DNs, and names that are ID fragments."""
     import sqlite3
 
+    from patina.graph import dn_key
     from patina.maintenance import InvalidBackupError, repair_dn_names, restore_store
     from patina.store import connect_readonly
 
@@ -1784,8 +1785,21 @@ def entity_repair_dn_names_cmd(
             typer.echo(f"    new name: {ent['new_name']}{kept}")
             for alias in ent["removed_aliases"]:
                 typer.echo(f"    remove alias: {alias}")
+        full_dn_names = sum(dn_key(ent["new_name"]) is not None for ent in repairs)
+        typer.echo(f"Full DN as the name: {full_dn_names} of {len(repairs)}")
     else:
         typer.echo("Nothing to repair.")
+
+    shared = [ent for ent in repairs if ent["also_held_by"]]
+    if shared:
+        typer.echo(
+            f"Possibly the same person, not merged: {len(shared)} repaired entity(ies) "
+            "whose new name another entity holds:"
+        )
+        for ent in shared:
+            for other in ent["also_held_by"]:
+                dn_note = "same full DN" if other["shares_full_dn"] else "no shared full DN"
+                typer.echo(f"  {ent['id']} and {other['id']} ({dn_note})")
 
     if review:
         typer.echo(f"Manual review, left unchanged: {len(review)} entity(ies):")

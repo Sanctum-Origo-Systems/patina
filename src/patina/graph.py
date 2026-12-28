@@ -15,6 +15,8 @@ _DN_HANDLE_RE = re.compile(
     r"/cn=[0-9a-f]{8}(?:-?[0-9a-f]{4}){3}-?[0-9a-f]{12}-(?P<handle>[^/=,]+)$",
     re.IGNORECASE,
 )
+_GUID_SHAPE = "00000000-0000-0000-0000-000000000000"
+_HEX_DIGIT_RE = re.compile(r"[0-9a-f]", re.IGNORECASE)
 
 # --- Identity contract (#444/#447/#511) ---
 # Identifier types, strongest first. This is the single source of truth for
@@ -89,9 +91,25 @@ def _dn_short_name(dn: str) -> str | None:
     return handle.casefold()
 
 
+def is_id_fragment(short_name: str) -> bool:
+    """True for a piece of a machine ID at the end of a DN, which is not a name (#747).
+
+    That is a GUID, whole or cut off anywhere after its first dash, or 10 to 32
+    hex digits without dashes. Letters a-f alone can be a name (``facade-bee``),
+    so a fragment has at least one digit.
+    """
+    if not any(c in "0123456789" for c in short_name):
+        return False
+    shape = _HEX_DIGIT_RE.sub("0", short_name)
+    if "-" in shape:
+        return _GUID_SHAPE.startswith(shape)
+    return 10 <= len(shape) <= 32 and not shape.strip("0")
+
+
 def dn_display_label(dn: str) -> str:
-    """How a person known only by a full DN is shown: its short name, else the DN."""
-    return _dn_short_name(dn) or dn
+    """How a person known only by a full DN is shown: its readable short name, else the DN."""
+    short_name = _dn_short_name(dn)
+    return dn if short_name is None or is_id_fragment(short_name) else short_name
 
 
 def is_dn_label(name: str, aliases: Iterable[str]) -> bool:
