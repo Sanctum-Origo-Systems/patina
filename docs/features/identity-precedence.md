@@ -195,10 +195,21 @@ output and the Owner approves it.
 ## Pruning non-person entities
 
 `patina entity prune --non-person` deletes entities that never sent a message
-and whose name doesn't look like a person's. A person who holds a full DN and
-whose name only comes from a DN is kept: the full DN itself, its short name, or
-a cut-off DN. Such a name says nothing about who it is. The command prints how
-many were kept for this reason.
+and whose name doesn't look like a person's, such as leftovers from text
+extraction. A name alone is no reason to delete a person who can be identified,
+so these are kept:
+
+- **Full DN:** the name only comes from a DN the person holds: the full DN
+  itself, its short name, or a cut-off DN. Such a name says nothing about who it
+  is.
+- **Slack ID**, as the name or an alias.
+- **Email address**, as the name or an alias, unless it is clearly automated,
+  such as `no-reply@` or `notifications@`.
+- **`/O=SINK/<id>`:** a record that one of our own repairs named.
+
+A record whose name is clearly not a person's, such as "Build Bot" or
+`no-reply@example.com`, is pruned whatever it holds. The command prints how many
+were kept for each reason.
 
 ## Cleaning up junk senders
 

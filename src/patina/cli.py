@@ -1421,10 +1421,16 @@ def entity_prune_cmd(
 
         result = prune_non_person_entities(conn, dry_run=not confirm, snapshot_token=token)
 
-        if result["kept"]:
-            typer.echo(
-                f"Kept {len(result['kept'])} person(s) known only by an Exchange directory name."
-            )
+        reasons = {
+            "dn": "person(s) known only by an Exchange directory name",
+            "slack_id": "person(s) known by a Slack ID",
+            "email": "person(s) known by an email address",
+            "sink": "record(s) named by a repair (/O=SINK/...)",
+        }
+        for known_by, label in reasons.items():
+            count = sum(ent["known_by"] == known_by for ent in result["kept"])
+            if count:
+                typer.echo(f"Kept {count} {label}.")
 
         if result["pruned"] == 0:
             typer.echo("No non-person entities found.")

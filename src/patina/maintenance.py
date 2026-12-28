@@ -1604,6 +1604,29 @@ def _is_known_by_dn_only(name: str, aliases: list[str]) -> bool:
     return _is_cut_off_dn(name) and bool(dn_keys(aliases))
 
 
+def _known_by(name: str, aliases: list[str]) -> str | None:
+    """Which identifier of one person says that a record is a person, whatever its name looks like.
+
+    "dn", "slack_id" or "email", or None if there is no such identifier or the
+    name is clearly not a person's (#767). An automated address identifies nobody.
+    """
+    if _is_known_by_dn_only(name, aliases):
+        return "dn"
+    if _BARE_EMAIL_RE.match(name):
+        is_other = is_automated_address(name) or is_non_person(name)
+    else:
+        # A cut-off DN counts as a non-person name, but says nothing about who it is.
+        is_other = is_non_person(name) and not _is_cut_off_dn(name)
+    if is_other:
+        return None
+    tokens = [name, *aliases]
+    if _collect_slack_ids(tokens):
+        return "slack_id"
+    if any(not (is_automated_address(e) or is_non_person(e)) for e in _proof_emails(tokens)):
+        return "email"
+    return None
+
+
 def prune_non_person_entities(
     conn: sqlite3.Connection,
     *,
@@ -1612,9 +1635,11 @@ def prune_non_person_entities(
 ) -> dict:
     """Delete entities that never sent anything and don't look like a person.
 
-    A person whose name only comes from a full DN they hold is kept: such a name
-    says nothing about who it is (#758). They are listed under ``kept`` when the
-    name check alone would have pruned them.
+    A person is kept if their name only comes from a full DN they hold (#758), or
+    if they hold a Slack ID or a personal email address and their name isn't
+    clearly a non-person's (#767). A record named by one of our own repairs is
+    kept too. They are listed under ``kept`` when the name check alone would have
+    pruned them, with ``known_by`` as the reason.
     """
     if not dry_run:
         _check_snapshot_token(conn, snapshot_token)
@@ -1638,8 +1663,13 @@ def prune_non_person_entities(
         if not is_non_person(r["name"]) and (not is_person or is_plausible_person_name(r["name"])):
             continue
         ent = {"id": r["id"], "name": r["name"]}
-        if is_person and _is_known_by_dn_only(r["name"], json.loads(r["aliases"] or "[]")):
-            kept.append(ent)
+        if _SINK_LABEL_RE.match(r["name"]):
+            known_by = "sink"
+        else:
+            aliases = [a for a in json.loads(r["aliases"] or "[]") if a]
+            known_by = _known_by(r["name"], aliases) if is_person else None
+        if known_by:
+            kept.append({**ent, "known_by": known_by})
         else:
             to_prune.append(ent)
 
