@@ -67,3 +67,8 @@ isolation = "worktree"
 # Override with env var JEV_MODE=shadow to enable
 [jev]
 mode = "off"
+
+[upgrade]
+# People use gh in Claude Code sessions opened in this folder, so `autoloop upgrade` must not
+# deny it. Build agents still can't use it, because it isn't in permissions.allow.
+skip = ["deny-rules"]
