@@ -61,7 +61,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install autoloop
-        run: pip install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.1.0
+        run: pip install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.29.0
       - name: Auto-close parent issue when last sub-issue completes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -87,6 +87,7 @@ jobs:
   # Rebuilds the Review Queue issue from live PR state on every PR change and CI run.
   # The other jobs only act on merged PRs, so the extra triggers don't change them.
   review-queue:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     concurrency:
       group: review-queue
@@ -107,7 +108,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install autoloop
-        run: pip install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.21.0
+        run: pip install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.29.0
       - name: Refresh review queue
         env:
           GH_TOKEN: ${{ github.token }}
