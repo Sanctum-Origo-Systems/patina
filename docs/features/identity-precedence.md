@@ -143,24 +143,6 @@ non-zero and leaves the store unchanged.
 Before `--confirm` is run on the live store, the Observer posts the dry-run
 output and the Owner approves it.
 
-## Cleaning up junk senders
-
-`patina entity fix-senders` (`fix_junk_senders`) looks at senders whose name is
-an Exchange DN or a bare email. Without `--confirm` it only shows its plan.
-
-- **One full DN** (ignoring letter case): this is a known person, not junk. The
-  person is never retyped. They are merged only into the holder of the same full
-  DN, or into the only other person who holds the same whole email address. A
-  merge that would put two full DNs or two Slack IDs on one person is refused.
-- **Possibly the same person:** a match on the DN's short name, a full name or
-  another alias, and any refused match, is only listed.
-- **A cut-off name next to a full DN** is left for
-  `patina entity repair-dn-names`.
-- **Several full DNs or Slack IDs** (a multi-identity sink): counted and left
-  alone, never merged or retyped.
-- **Anything else**, such as a bare email or a cut-off DN with no full DN, is
-  merged into the person it resolves to, or retyped as `reference`.
-
 ## Splitting a mixed record
 
 `patina entity split <id>` (`split_dn_sink`) gives the messages of a record that
@@ -204,6 +186,24 @@ Stop any running ingest first. `--confirm` makes a backup, then writes
 everything in one transaction. If nothing changes, it makes no backup. Before it
 is run on the live store, the Observer posts the preview's counts and the Owner
 approves it.
+
+## Cleaning up junk senders
+
+`patina entity fix-senders` (`fix_junk_senders`) looks at senders whose name is
+an Exchange DN or a bare email. Without `--confirm` it only shows its plan.
+
+- **One full DN** (ignoring letter case): this is a known person, not junk. The
+  person is never retyped. They are merged only into the holder of the same full
+  DN, or into the only other person who holds the same whole email address. A
+  merge that would put two full DNs or two Slack IDs on one person is refused.
+- **Possibly the same person:** a match on the DN's short name, a full name or
+  another alias, and any refused match, is only listed.
+- **A cut-off name next to a full DN** is left for
+  `patina entity repair-dn-names`.
+- **Several full DNs or Slack IDs** (a multi-identity sink): counted and left
+  alone, never merged or retyped.
+- **Anything else**, such as a bare email or a cut-off DN with no full DN, is
+  merged into the person it resolves to, or retyped as `reference`.
 
 ## Consumers
 
