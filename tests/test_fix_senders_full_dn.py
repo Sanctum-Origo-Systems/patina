@@ -24,7 +24,14 @@ FRAGMENT_DN = f"{R}/cn={G1}-1a2b3c4d-5e"
 SHORT_DN = f"{R}/cn={G1}-jexample"
 OTHER_DN = f"{R}/cn={G2}-jexample"
 EMAIL = "jordan@example.com"
-NOTHING = {"merged": [], "retyped": [], "split_needed": [], "possibly_same": [], "cut_off": []}
+NOTHING = {
+    "merged": [],
+    "retyped": [],
+    "split_needed": [],
+    "possibly_same": [],
+    "cut_off": [],
+    "email_only": [],
+}
 
 
 def _add(conn, eid, name, aliases=(), *, sender=True, kind="person", owner=0, seen="2026-01-01"):
@@ -195,14 +202,15 @@ def test_nobody_is_merged_into_a_record_of_several_people(db_conn):
     assert result["possibly_same"][0]["others"] == [{"id": "sink", "shares_full_dn": True}]
 
 
-def test_bare_email_and_cut_off_names_behave_as_before(db_conn):
+def test_bare_email_and_cut_off_names_without_a_full_dn(db_conn):
     _add(db_conn, "a", EMAIL)
     _add(db_conn, "b", "Jordan", sender=False)
     _add(db_conn, "c", "nobody@example.com")
     _add(db_conn, "d", CUT_OFF)
     result = _fix(db_conn)
     assert _merges(result) == {"a": "b"}
-    assert {r["id"] for r in result["retyped"]} == {"c", "d"}
+    assert [r["id"] for r in result["email_only"]] == ["c"]
+    assert [r["id"] for r in result["retyped"]] == ["d"]
 
 
 def test_cli_lists_the_pair_and_changes_nothing(db_path):

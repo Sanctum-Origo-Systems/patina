@@ -1580,7 +1580,7 @@ def entity_fix_senders_cmd(
     ),
     home: Path | None = typer.Option(None, "--home", help="Custom home directory"),
 ) -> None:
-    """Merge or retype junk sender entities (cut-off DNs and raw emails)."""
+    """Merge or retype junk sender entities (cut-off DNs and automated email addresses)."""
     from patina.maintenance import backup_store, fix_junk_senders
 
     db_path = get_db_path(home)
@@ -1615,6 +1615,13 @@ def entity_fix_senders_cmd(
                 "person(s) whose short name or other details another entity holds:"
             )
             _echo_possibly_same((p["id"], p["others"]) for p in result["possibly_same"])
+        if result["email_only"]:
+            typer.echo(
+                "Known only by an email address, left unchanged: "
+                f"{len(result['email_only'])} person(s):"
+            )
+            for person in result["email_only"]:
+                typer.echo(f"  {person['name']}")
 
         if not merged and not retyped:
             typer.echo("No junk sender entities found.")
