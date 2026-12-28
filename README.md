@@ -65,6 +65,7 @@ patina backfill-decisions          # backfill decisions from your past reactions
 
 # Entity & data maintenance
 # Commands marked (--confirm) preview by default and only write with --confirm.
+patina version                     # version, install path and git commit (also: patina --version)
 patina status                      # database status
 patina entity list                 # list all entities
 patina entity merge <drop> <keep>  # merge entities, rewire references
@@ -179,6 +180,15 @@ Patina is not a standalone agent competing with autonomous agent projects. It is
   }
 }
 ```
+
+**Check the version.** The `patina` command and the MCP server can be separate installs on different versions. Check each one:
+
+```bash
+patina version                                     # the command
+cd /path/to/patina && uv run patina-mcp --version  # the MCP server, from the "cwd" above
+```
+
+Both print the version and the folder they run from. In a git checkout they add the commit, and tell you to run `uv sync` when `pyproject.toml` has a different version from the installed one. The MCP server also reports its version to the host when it connects.
 
 ## Configuration
 

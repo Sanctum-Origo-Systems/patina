@@ -52,6 +52,7 @@ from patina.store import (
 )
 from patina.style.consolidator import build_all_profiles
 from patina.style.draft import generate_draft, load_style_profile
+from patina.version import version_text
 
 app = typer.Typer(help="Patina — a cognitive app that compounds.")
 objectives_app = typer.Typer(help="Manage objectives.")
@@ -66,6 +67,31 @@ heartbeat_app = typer.Typer(help="Background heartbeat tasks.")
 app.add_typer(heartbeat_app, name="heartbeat")
 owner_app = typer.Typer(help="Owner entity management.")
 app.add_typer(owner_app, name="owner")
+
+
+def _version_option(value: bool) -> None:
+    if value:
+        typer.echo(version_text())
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        callback=_version_option,
+        is_eager=True,
+        help="Show the version and where Patina runs from.",
+    ),
+) -> None:
+    pass
+
+
+@app.command("version")
+def version_cmd() -> None:
+    """Show the version and where Patina runs from."""
+    typer.echo(version_text())
 
 
 def _bootstrap_home(home_dir: Path) -> None:
