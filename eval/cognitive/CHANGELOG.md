@@ -1,3 +1,7 @@
+## v0.46.5 (2026-12-29)
+- #778: Fix: leave calendar entries alone when split and reprocess mark messages as unprocessed ($0.00)
+Total: 1 PRs, $0.00
+
 ## v0.46.4 (2026-12-29)
 - #770: Fix: don't turn people with surnames like Head or Press into organizations ($0.00)
 Total: 1 PRs, $0.00
