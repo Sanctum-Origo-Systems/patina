@@ -12,9 +12,10 @@ from typer.testing import CliRunner
 
 import patina.maintenance as maintenance
 from patina.cli import app
+from patina.extraction import extractable_observations
 from patina.graph import _is_multi_identity, dn_keys, resolve_entity_id, upsert_entity
 from patina.maintenance import split_dn_sink
-from patina.models import Entity
+from patina.models import Entity, IngestionOutcome
 from patina.store import connect, get_db_path, init_db
 
 CUT = "/o=ExampleOrg/ou=Exchange Administrative Group"
@@ -47,13 +48,24 @@ class Store:
         )
         self.conn.commit()
 
-    def message(self, meta, *, sender="mixed", source=MAIL, channel=None, text=TEXT):
+    def message(
+        self,
+        meta,
+        *,
+        sender="mixed",
+        source=MAIL,
+        channel=None,
+        text=TEXT,
+        outcome=IngestionOutcome.RETAIN_AND_EXTRACT,
+    ):
         self.count += 1
         oid = f"o{self.count}"
+        channel = channel or f"email:{oid}"
         self.conn.execute(
             "INSERT INTO observations (id, source, channel_id, timestamp, sender_entity_id, text,"
-            " metadata, ingested_at, processed) VALUES (?, ?, ?, ?, ?, ?, ?, '2026-01-01', 1)",
-            (oid, source, channel or f"email:{oid}", self.count, sender, text, json.dumps(meta)),
+            " metadata, ingested_at, processed, outcome)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, '2026-01-01', 1, ?)",
+            (oid, source, channel, self.count, sender, text, json.dumps(meta), outcome),
         )
         self.conn.commit()
         return oid
@@ -362,6 +374,30 @@ def test_what_moves_with_a_message_and_what_stays(store):
         "SELECT entity_id, alias, action FROM entity_alias_provenance WHERE adapter='maintenance'"
     )
     assert [tuple(r) for r in rows] == [("mixed", DN1, "removed")]
+
+
+def test_split_leaves_calendar_entries_processed(store):
+    """Live trigger shape: extract never reads RETAIN_ONLY rows, so none is reset (#776)."""
+    email = "jordan.example@example.com"
+    calendar = {
+        "source": "outlook_mcp_calendar",
+        "channel": f"calendar:{email}",
+        "text": "The quick brown fox – weekly (Müller, Jordan)",
+        "outcome": IngestionOutcome.RETAIN_ONLY,
+    }
+    moved_mail, other_mail = store.mixed()
+    store.person("jordan", "Example, Jordan", DN1, email)
+    old_mail = store.message({}, sender="jordan")
+    moved_entry = store.message({"organizer_dn": email}, **calendar)
+    old_entry = store.message({"organizer_dn": email}, sender="jordan", **calendar)
+
+    store.split()
+
+    assert store.sender(moved_entry) == store.sender(moved_mail) == "jordan"
+    processed = dict(store.conn.execute("SELECT id, processed FROM observations"))
+    assert processed == {moved_mail: 0, old_mail: 0, moved_entry: 1, old_entry: 1, other_mail: 1}
+    readable = [r["id"] for r in extractable_observations(store.conn, limit=10)]
+    assert readable == [moved_mail, old_mail]
 
 
 # --- Running it again, failing halfway ---
