@@ -2366,6 +2366,44 @@ def test_reprocess_dry_run(db_conn):
     assert row["processed"] == 1
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {},
+        {"since": "1970-01-01T00:16:40+00:00"},
+        {"source": "outlook_mcp"},
+        {"since": "1970-01-01T00:16:40+00:00", "source": "outlook_mcp"},
+    ],
+    ids=["all", "since", "source", "since-and-source"],
+)
+def test_reprocess_leaves_retain_only_rows(db_conn, filters, dry_run):
+    """Extract never reads RETAIN_ONLY rows, so they are neither reset nor counted (#776)."""
+    entry = _obs("cal-1", None, source="outlook_mcp", ts=2000.0, processed=1)
+    entry.outcome = IngestionOutcome.RETAIN_ONLY
+    insert_observation(db_conn, entry)
+    insert_observation(db_conn, _obs("mail-1", None, source="outlook_mcp", ts=2000.0, processed=1))
+
+    result = reprocess_observations(db_conn, dry_run=dry_run, **filters)
+
+    assert result["reset_count"] == 1
+    rows = db_conn.execute("SELECT id, processed FROM observations").fetchall()
+    assert {r["id"]: r["processed"] for r in rows} == {"cal-1": 1, "mail-1": int(dry_run)}
+
+
+def test_reprocess_resets_a_promoted_row(db_conn):
+    entry = _obs("cal-1", None, source="outlook_mcp_calendar", processed=1)
+    entry.outcome = IngestionOutcome.RETAIN_ONLY
+    insert_observation(db_conn, entry)
+    assert reprocess_observations(db_conn)["reset_count"] == 0
+
+    promote_observations(db_conn, obs_id="cal-1", confirm=True)
+
+    assert reprocess_observations(db_conn)["reset_count"] == 1
+    row = db_conn.execute("SELECT processed FROM observations WHERE id = 'cal-1'").fetchone()
+    assert row["processed"] == 0
+
+
 # ── promote_observations / ingestion_outcome_counts (#671) ──
 
 

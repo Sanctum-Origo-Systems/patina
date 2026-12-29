@@ -13,6 +13,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
+from patina.extraction import mark_observations_unprocessed
 from patina.graph import _SLACK_ID_PAT as _SLACK_ID_RE
 from patina.graph import (
     _dn_trailing_handle,
@@ -2593,8 +2594,8 @@ def split_dn_sink(
     only with *include_guessed*.
 
     A message takes along its metadata, decisions and queued actions. Claims,
-    relationships and style data stay: the receiving person's messages are marked
-    unprocessed, so the next extraction derives theirs again.
+    relationships and style data stay: the receiving person's RETAIN_AND_EXTRACT
+    messages are marked unprocessed, so the next extraction derives theirs again.
 
     A dry run only returns the plan. A real run makes the plan, the backup and
     all changes in one transaction, and makes no backup if nothing changes.
@@ -2661,9 +2662,7 @@ def _apply_split(conn: sqlite3.Connection, entity_id: str, plan: dict) -> None:
         )
 
     for target_id in {m["target_id"] for m in plan["moves"]}:
-        conn.execute(
-            "UPDATE observations SET processed = 0 WHERE sender_entity_id = ?", (target_id,)
-        )
+        mark_observations_unprocessed(conn, ["sender_entity_id = ?"], [target_id])
 
 
 def reprocess_observations(
@@ -2673,7 +2672,11 @@ def reprocess_observations(
     source: str | None = None,
     dry_run: bool = False,
 ) -> dict:
-    conditions = ["processed = 1"]
+    """Mark processed observations unprocessed, so the next extraction reads them again.
+
+    Only RETAIN_AND_EXTRACT rows are reset and counted: extraction never reads others (#776).
+    """
+    conditions: list[str] = []
     params: list[str] = []
 
     if since:
@@ -2687,24 +2690,10 @@ def reprocess_observations(
         conditions.append("source = ?")
         params.append(source)
 
-    where = " AND ".join(conditions)
-
-    count = conn.execute(
-        f"SELECT COUNT(*) AS c FROM observations WHERE {where}",
-        params,
-    ).fetchone()["c"]
-
-    result = {"reset_count": count}
-
-    if dry_run or count == 0:
-        return result
-
-    conn.execute(
-        f"UPDATE observations SET processed = 0 WHERE {where}",
-        params,
-    )
-    conn.commit()
-    return result
+    count = mark_observations_unprocessed(conn, conditions, params, dry_run=dry_run)
+    if count and not dry_run:
+        conn.commit()
+    return {"reset_count": count}
 
 
 # Keys a promote --filter expression may use, and the observation column each matches.

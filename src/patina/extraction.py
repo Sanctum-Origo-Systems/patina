@@ -48,6 +48,22 @@ def mark_empty_observations_processed(conn: sqlite3.Connection, *, dry_run: bool
     return count
 
 
+def mark_observations_unprocessed(
+    conn: sqlite3.Connection, conditions: list[str], params: list, *, dry_run: bool = False
+) -> int:
+    """Mark processed RETAIN_AND_EXTRACT rows that meet all conditions unprocessed.
+
+    Returns the count; ``dry_run`` only counts. RETAIN_ONLY rows are left out: extraction
+    never reads them, so they would stay unprocessed for good (#776). Does not commit.
+    """
+    where = " AND ".join(["processed = 1", "outcome = ?", *conditions])
+    params = [IngestionOutcome.RETAIN_AND_EXTRACT, *params]
+    count = conn.execute(f"SELECT COUNT(*) FROM observations WHERE {where}", params).fetchone()[0]
+    if count and not dry_run:
+        conn.execute(f"UPDATE observations SET processed = 0 WHERE {where}", params)
+    return count
+
+
 def extractable_observations(conn: sqlite3.Connection, *, limit: int) -> list[sqlite3.Row]:
     """Unprocessed observations belief extraction may read, oldest first.
 

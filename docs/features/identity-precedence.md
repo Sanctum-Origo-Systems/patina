@@ -127,7 +127,8 @@ metadata and decisions, and queued actions about that message. **What stays:**
 claims, relationships, predictions and style data. They belong to the record as a
 whole, and nothing proves whose they are. All messages of a person who received
 some are marked unprocessed, so the next `patina extract` derives that
-person's claims again.
+person's claims again. Calendar entries (`RETAIN_ONLY`) are not, because extract
+never reads them.
 
 **What is left of the record:** a record with no full DN and no Slack ID is
 nobody's, so no new mail goes to it. The split also removes the handles, emails
