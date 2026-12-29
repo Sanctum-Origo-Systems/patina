@@ -8,7 +8,7 @@
 
 ```bash
 # Install (from GitHub; the "patina" package on PyPI is an unrelated project)
-uv tool install git+https://github.com/Sanctum-Origo-Systems/patina.git@v0.46.4
+uv tool install git+https://github.com/Sanctum-Origo-Systems/patina.git@v0.46.5
 
 # Initialize
 patina init
