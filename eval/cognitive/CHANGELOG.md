@@ -1,3 +1,7 @@
+## v0.46.4 (2026-12-29)
+- #770: Fix: don't turn people with surnames like Head or Press into organizations ($0.00)
+Total: 1 PRs, $0.00
+
 ## v0.46.3 (2026-12-28)
 - #768: Fix: stop entity prune from deleting people known only by an email address or Slack ID ($0.00)
 - #766: Fix: keep people known only by an email address when fix-senders cleans up ($0.00)
