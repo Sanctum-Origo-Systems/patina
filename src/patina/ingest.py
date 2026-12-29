@@ -249,7 +249,11 @@ def _ingest_messages(
             sender_id = owner_entity_id
         else:
             sender = extract_sender_entity(
-                msg.user_id, msg.user_name, source_family=family, conn=conn
+                msg.user_id,
+                msg.user_name,
+                source_family=family,
+                sender_dn=msg.sender_dn,
+                conn=conn,
             )
             upsert_entity(conn, sender, adapter=family, observation_id=obs_id)
             sender_id = sender.id

@@ -160,10 +160,16 @@ def extract_sender_entity(
     user_name: str | None = None,
     *,
     source_family: str = "slack",
+    sender_dn: str | None = None,
     conn: sqlite3.Connection | None = None,
 ) -> Entity | None:
+    """The entity that a message's sender stands for.
+
+    *sender_dn* is a DN that the source gave next to the sender. It only helps to
+    tell a person from an organization (#769), and is not added to the aliases.
+    """
     from patina.graph import dn_display_label, identifier_type
-    from patina.maintenance import is_organization
+    from patina.maintenance import is_organization, is_person_with_organization_word
 
     # A DN sent as the name is an identifier, not a display name: a full one is
     # kept whole as an alias, a cut-off one is dropped (#731).
@@ -201,7 +207,11 @@ def extract_sender_entity(
     if user_name and user_name != user_id:
         aliases.append(user_name)
 
-    is_org = not is_dn_only and is_organization(canonical_name)
+    is_org = (
+        not is_dn_only
+        and is_organization(canonical_name)
+        and not is_person_with_organization_word(canonical_name, [*aliases, sender_dn or ""])
+    )
     entity_type = "organization" if is_org else "person"
 
     entity_id = _make_id("person", user_id)
