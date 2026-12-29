@@ -1,0 +1,103 @@
+{
+  "date": "2026-12-29",
+  "total_prs": 189,
+  "total_implementations": 189,
+  "implement_run_count": 183,
+  "resolved_run_count": 183,
+  "pending_run_count": 0,
+  "first_attempt_count": 165,
+  "first_attempt_rate": 0.9,
+  "avg_cost_usd": 1.73,
+  "avg_review_cost_usd": 0.27,
+  "review_cost_run_count": 71,
+  "avg_duration_seconds": 726,
+  "attempt_distribution": {
+    "1": 166,
+    "2": 14,
+    "3+": 3
+  },
+  "human_edit_rate": 0.33,
+  "human_edit_count": 62,
+  "merged_pr_count": 189,
+  "pending_pr_count": 0,
+  "closed_without_merge": 6,
+  "data_as_of": "2026-12-28T14:17:06.687919+00:00",
+  "history_rows": 329,
+  "modules": {
+    "other": {
+      "implementations": 30,
+      "implement_run_count": 29,
+      "resolved_run_count": 29,
+      "pending_count": 0,
+      "first_attempt_rate": 0.79,
+      "avg_cost_usd": 1.62,
+      "human_edit_rate": 0.07,
+      "merged_clean_count": 27
+    },
+    "src/patina/": {
+      "implementations": 121,
+      "implement_run_count": 116,
+      "resolved_run_count": 116,
+      "pending_count": 0,
+      "first_attempt_rate": 0.97,
+      "avg_cost_usd": 1.88,
+      "human_edit_rate": 0.51,
+      "merged_clean_count": 57
+    },
+    "src/patina/adapters/": {
+      "implementations": 17,
+      "implement_run_count": 11,
+      "resolved_run_count": 11,
+      "pending_count": 0,
+      "first_attempt_rate": 0.82,
+      "avg_cost_usd": 1.33,
+      "human_edit_rate": 0.0,
+      "merged_clean_count": 17
+    },
+    "src/patina/autonomy/": {
+      "implementations": 2,
+      "implement_run_count": 2,
+      "resolved_run_count": 2,
+      "pending_count": 0,
+      "first_attempt_rate": 0.5,
+      "avg_cost_usd": 1.94,
+      "human_edit_rate": 0.0,
+      "merged_clean_count": 2
+    },
+    "src/patina/beliefs/": {
+      "implementations": 12,
+      "implement_run_count": 11,
+      "resolved_run_count": 11,
+      "pending_count": 0,
+      "first_attempt_rate": 0.82,
+      "avg_cost_usd": 1.37,
+      "human_edit_rate": 0.0,
+      "merged_clean_count": 11
+    },
+    "src/patina/mcp/": {
+      "implementations": 11,
+      "implement_run_count": 9,
+      "resolved_run_count": 9,
+      "pending_count": 0,
+      "first_attempt_rate": 1.0,
+      "avg_cost_usd": 0.8,
+      "human_edit_rate": 0.0,
+      "merged_clean_count": 11
+    },
+    "src/patina/priority/": {
+      "implementations": 2,
+      "implement_run_count": 2,
+      "resolved_run_count": 2,
+      "pending_count": 0,
+      "first_attempt_rate": 1.0,
+      "avg_cost_usd": 1.33,
+      "human_edit_rate": 0.0,
+      "merged_clean_count": 2
+    }
+  },
+  "fixup_window_days": 7,
+  "period_first_attempt_rate": 1.0,
+  "period_avg_cost_usd": 1.73,
+  "period_human_edit_rate": 0.67,
+  "period_n": 5
+}
