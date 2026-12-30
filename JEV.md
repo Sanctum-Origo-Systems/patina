@@ -1,6 +1,6 @@
 # JEV Report
 
-**Verdict:** Jev agreed on 88% (n=24 live) of confident calls
+**Verdict:** Jev agreed on 88% (n=25 live) of confident calls
 
 **Band:** 0.15–0.85 (from config); triage.needs_decomposition: 0.35–0.85
 
@@ -8,10 +8,10 @@
 
 ```mermaid
 xychart-beta
-    title "Triage: Jev vs Incumbent (n=164 live)"
+    title "Triage: Jev vs Incumbent (n=165 live)"
     x-axis ["Agreed", "Disagreed", "Uncertain (fell back)"]
     y-axis "Decisions" 0 --> 141
-    bar [21, 3, 140]
+    bar [22, 3, 140]
 ```
 
 ```mermaid
@@ -25,24 +25,24 @@ xychart-beta
 ```mermaid
 xychart-beta
     title "Weekly Triage Agreement When Confident"
-    x-axis ["9/28 (n=2 live)", "10/5 (n=1 live)", "10/12 (n=3 live)", "10/26 (n=7 live)", "11/2 (n=2 live)", "11/9 (n=1 live)", "11/16 (n=7 live)", "11/23 (n=1 live)"]
+    x-axis ["9/28 (n=2 live)", "10/5 (n=1 live)", "10/12 (n=3 live)", "10/26 (n=7 live)", "11/2 (n=2 live)", "11/9 (n=1 live)", "11/16 (n=7 live)", "11/23 (n=1 live)", "12/28 (n=1 live)"]
     y-axis "% agreed" 0 --> 100
-    bar [100, 100, 100, 100, 50, 0, 86, 100]
+    bar [100, 100, 100, 100, 50, 0, 86, 100, 100]
 ```
 
 ## Counts
 
-- **Total entries:** 415
-- **Live entries:** 343
+- **Total entries:** 416
+- **Live entries:** 344
 - **Backfilled entries:** 72
-- **Date range:** 2026-07-03 to 2026-12-28
+- **Date range:** 2026-07-03 to 2026-12-29
 
 ## Triage Agreement
 
-- **Agreed:** 21 of 164
-- **Disagreed:** 3 of 164
-- **Uncertain (fell back):** 140 of 164
-- **When confident, agreed:** 21 of 24 — 88% (n=24 live)
+- **Agreed:** 22 of 165
+- **Disagreed:** 3 of 165
+- **Uncertain (fell back):** 140 of 165
+- **When confident, agreed:** 22 of 25 — 88% (n=25 live)
 - **Disagreement breakdown:**
   - needs-decomposition-vs-rejected: 2
   - ready-vs-rejected: 1
@@ -60,7 +60,7 @@ xychart-beta
 | 11/9 | 0 | 1 | 5 | 6 |
 | 11/16 | 6 | 1 | 22 | 29 |
 | 11/23 | 1 | 0 | 2 | 3 |
-| 12/28 | 0 | 0 | 7 | 7 |
+| 12/28 | 1 | 0 | 7 | 8 |
 
 ## Auto-Merge Agreement
 
@@ -89,26 +89,26 @@ Live rows only; shadow and backfilled rows are excluded. A suggested band edge n
 | 0.35–0.5 | n=0 | — |
 | 0.5–0.65 | n=0 | — |
 | 0.65–0.85 | n=22 | 77% |
-| 0.85–1 | n=161 | 84% |
+| 0.85–1 | n=162 | 85% |
 
 - **Band:** 0.15–0.85 (from config)
-- **Suggested band edges:** no edge reaches 95% (n=184)
-- **Baseline:** always accept: 83%, n=184 vs Jev: 84%, n=184
+- **Suggested band edges:** no edge reaches 95% (n=185)
+- **Baseline:** always accept: 83%, n=185 vs Jev: 84%, n=185
 
 ### triage.needs_decomposition
 
 | Bin | n | % needs-decomposition |
 |-----|---|---|
 | 0–0.15 | n=9 | 0% |
-| 0.15–0.35 | n=40 | 8% |
+| 0.15–0.35 | n=41 | 7% |
 | 0.35–0.5 | n=27 | 7% |
 | 0.5–0.65 | n=33 | 15% |
 | 0.65–0.85 | n=63 | 48% |
 | 0.85–1 | n=12 | 75% |
 
 - **Band:** 0.35–0.85 (from config)
-- **Suggested band edges:** no edge reaches 95% (n=184)
-- **Baseline:** never decompose: 73%, n=184 vs Jev: 62%, n=184
+- **Suggested band edges:** no edge reaches 95% (n=185)
+- **Baseline:** never decompose: 74%, n=185 vs Jev: 63%, n=185
 
 ### auto-merge.meets_acceptance_criteria
 
@@ -165,4 +165,4 @@ xychart-beta
 
 ---
 
-*Generated at 2026-12-29 05:10 UTC*
+*Generated at 2026-12-30 05:10 UTC*
